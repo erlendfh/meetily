@@ -507,10 +507,13 @@ silently rename that person in every other meeting. Removing a name deletes the
 mapping and restores the lowest available `Speaker N` label. Blank Save and the
 explicit **Remove name** action share this operation.
 
-Retranscription replaces transcript rows, so it also deletes that meeting's
-person mappings and prunes orphan people in the same transaction. Meeting
-deletion performs the same explicit cleanup even if SQLite foreign-key
-enforcement differs across legacy databases.
+Retranscription (`audio/retranscription.rs`) deletes and re-inserts the
+meeting's transcript rows but leaves its person mappings in place, so a meeting
+can keep mappings for labels no line carries any more; the next Identify
+Speakers run uses them as names to match. Meeting deletion deletes the meeting's
+mappings explicitly, since SQLite foreign-key enforcement differs across legacy
+databases. Neither path deletes people: a contact stays after its last meeting
+is gone.
 
 Person Q&A is loaded in Rust by `ask_person`; React never supplies its own
 corpus. Context contains only the person's mapped messages plus user-visible

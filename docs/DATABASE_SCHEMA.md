@@ -230,8 +230,8 @@ merges) change `transcripts.speaker` components and reconcile these links in one
 transaction; they record no history (see issue #4 for undo). Retranscription
 (`audio/retranscription.rs`) deletes and re-inserts the meeting's transcript rows
 but leaves its `person_speakers` links in place, so a meeting can hold links for
-labels that no line carries any more. ARCHITECTURE.md's people section describes
-retranscription as also deleting these links; the code does not.
+labels that no line carries any more. Neither retranscription nor meeting
+deletion deletes `people` rows.
 
 Not in the database: voice profiles (named voiceprints) and the local user
 voiceprint are files managed by `diarization/voice_profiles.rs` and
