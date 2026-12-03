@@ -207,6 +207,9 @@ source labels rather than guessing a speaker or switching engines.
 
 ## 3. Post-call processing and model selection
 
+Tables, columns, owners and migration rules are in
+[DATABASE_SCHEMA.md](DATABASE_SCHEMA.md); update it with every migration.
+
 Summary-generated title ownership, placeholder rejection and completion refresh
 are documented in [SUMMARY_GENERATED_TITLES.md](SUMMARY_GENERATED_TITLES.md).
 

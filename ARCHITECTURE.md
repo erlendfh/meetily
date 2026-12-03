@@ -476,10 +476,14 @@ legacy content, never raw JSON or hidden `english_cache`. `/person?id=...` is a
 query-driven static route because local SQLite people cannot be known during a
 Next static export.
 
-The migration `20260811000000_add_people.sql` adds:
+The migration `20260811000000_add_people.sql` adds `people` and
+`person_speakers`; `20260928000000_unified_workspace.sql` later adds contact
+details and `is_manual` to `people`. Current columns, keys and owners for every
+table are in [docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md):
 
 ```text
-people(id, display_name, normalized_name, notes, created_at, updated_at)
+people(id, display_name, normalized_name, notes, created_at, updated_at,
+       email, company, role, phone, is_manual)
 person_speakers(person_id, meeting_id, speaker_label)
 ```
 
