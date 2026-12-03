@@ -82,12 +82,43 @@ any cluster.
 
 ## Unchanged
 
-- Live recording: the microphone is still labeled "You" and system audio uses the
-  live engine's channels. Only the post-call rerun diarizes the microphone.
+- Live recording with Nemotron: the microphone is still labeled "You" and system
+  audio uses the engine's channels. See "Live recording" for Pyannote.
 - Echo (speaker audio leaking into the microphone) is not handled. Open limit:
   https://github.com/erlendfh/meetily/issues/3
 - Live Nemotron diarization of the microphone is out of scope:
   https://github.com/erlendfh/meetily/issues/2
+
+## Live recording (Pyannote)
+
+With the Pyannote engine, `diarization/online.rs` labels microphone turns through
+the same live matcher as system turns, so an in-room colleague gets their own
+"Speaker N" (or a matched profile name) instead of "You".
+
+- Who is "You": a single `user_anchor`, set by `resolve_user_anchor`. With an
+  enrolled voiceprint it is speaker 0 from `start()`. Without one, the first
+  speaker actually assigned on the mic path (an embedded segment) becomes the
+  anchor. It never changes during the call. This replaces the old mic-ratio
+  heuristic, which stops working once colleagues also arrive on the mic. The
+  rule is deliberately stable rather than smart; the post-call pass relabels
+  with the whole recording.
+- The system path skips the anchor centroid. Short or failed-embedding mic
+  segments reuse the last mic speaker and never set the anchor; with no mic
+  speaker yet they return `None` and the worker falls back to "You".
+- Profile names are matched for every non-anchor speaker on both paths; the
+  anchor never gets one.
+- `TranscriptUpdate.source_type` still comes from the capture device, independent
+  of the label.
+- Live Nemotron is unchanged: mic turns stay "You"
+  (https://github.com/erlendfh/meetily/issues/2).
+- Limits: the first mic voice is taken as the user without a voiceprint, so if a
+  colleague speaks first they are labeled "You" until the post-call pass.
+  Thresholds and `MAX_LIVE_SPEAKERS` are unchanged. Only `resolve_user_anchor`
+  has a unit test; the model-dependent path is not covered by automated tests.
+- Live qualification is pending (needs real people). Record a short meeting with
+  Pyannote and two people on the mic. Check that the second voice gets its own
+  live label, that "You" stays stable, and that the live speakers list
+  (`LivePanel.tsx`, which keys off `isUser` and the "You" label) behaves.
 
 ## Known limits
 

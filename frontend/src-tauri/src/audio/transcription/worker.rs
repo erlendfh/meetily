@@ -9,12 +9,15 @@
 //! ## Speaker labelling
 //! Each segment is labelled before being emitted:
 //!
-//! 1. **Live diarization** (preferred) — `crate::diarization::online` embeds the
-//!    segment and matches it against voices heard so far, yielding
-//!    "Speaker 1/2/3". Active only when the diarization models are installed.
-//! 2. **Capture-source fallback** — reads `device_type`, which for mixed audio
-//!    can only ever produce "You". Retained purely so transcripts still carry
-//!    some label without the models.
+//! 1. **Live diarization** (preferred) — with the Pyannote engine,
+//!    `crate::diarization::online` embeds the segment and matches it against
+//!    voices heard so far. Both tracks are labelled: the user's anchor speaker
+//!    (enrolled voiceprint, else the first mic voice) is "You", and other
+//!    voices, including in-room colleagues on the microphone, become
+//!    "Speaker N" or a matched profile name.
+//! 2. **Fallback** — microphone chunks are "You" when live Pyannote is inactive
+//!    or live Nemotron is selected (mic voices are not diarized live there; see
+//!    issue #2), and system chunks are "Guest".
 //!
 //! The label travels to the frontend as `TranscriptUpdate.source`, which
 //! `TranscriptContext` maps onto `Transcript.speaker` for rendering. Running the
@@ -209,13 +212,17 @@ pub fn start_transcription_task<R: Runtime>(
                         };
                         let mut chunk_source = match &chunk.device_type {
                                 crate::audio::recording_state::DeviceType::Microphone => {
-                                    // Still feed the online diarizer so it learns the
-                                    // user's voice embedding for later offline refine.
-                                    let _ = crate::diarization::online::assign_speaker(
+                                    // The user's anchor is "You"; other in-room voices
+                                    // get Speaker N. `None` (Pyannote inactive, live
+                                    // Nemotron selected, or no mic voice yet) stays "You".
+                                    match crate::diarization::online::assign_speaker(
                                         &chunk.data,
                                         true,
-                                    );
-                                    "You".to_string()
+                                    ) {
+                                        Some(s) if s.is_user => "You".to_string(),
+                                        Some(s) => s.profile_name.unwrap_or_else(|| format!("Speaker {}", s.index + 1)),
+                                        None => "You".to_string(),
+                                    }
                                 }
                                 crate::audio::recording_state::DeviceType::System => {
                                     match crate::diarization::online::assign_speaker(

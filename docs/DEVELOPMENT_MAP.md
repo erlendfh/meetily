@@ -126,7 +126,7 @@ recording_commands.rs: start command
               -> VAD speech turns -> transcription queue
         -> persist mic/system source tracks and mixed playback audio
      -> transcription/worker.rs: transcribe each source's speech turn
-        -> microphone: You (live only; post-call Identify Speakers diarizes mic voices and picks You by voiceprint)
+        -> microphone: Pyannote anchor/Speaker N; Nemotron selected: You (post-call Identify Speakers diarizes mic voices and picks You by voiceprint)
         -> Pyannote selected: online embedding/centroid speaker matching
         -> Nemotron selected: query streaming timeline by turn start + duration
         -> transcript-update event
@@ -179,7 +179,7 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 - Preserve silence and timeline gaps. Concatenating VAD speech turns without
   their gaps is not a continuous recording and corrupts streaming timing.
 - Mic and system audio must not be mixed before source attribution. Microphone
-  audio is labeled `You` during live recording; post-call, microphone voices are diarized and `You` is chosen by voiceprint. Remote model channels remain `Speaker N`.
+  audio is labeled live by the Pyannote anchor rule (`You` or `Speaker N`; `You` with Nemotron); post-call, microphone voices are diarized and `You` is chosen by voiceprint. Remote model channels remain `Speaker N`.
 - Speaker channels are meeting-local. The live model/cache is recreated for each
   recording. Changing settings during a call affects the next live session.
 - One transcript turn currently gets one greatest-overlap label. Do not split
