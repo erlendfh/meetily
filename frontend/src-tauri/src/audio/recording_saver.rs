@@ -27,6 +27,10 @@ pub struct TranscriptSegment {
     /// offline diarize both depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    /// Capture device ("mic" / "system") from the live update, written to
+    /// transcripts.json. Unlike `speaker`, diarization never rewrites it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
 }
 
 /// Meeting metadata structure
@@ -168,6 +172,7 @@ impl RecordingSaver {
             confidence: 1.0,
             sequence_id: 0,
             speaker: None,
+            source_type: None,
         };
         self.add_transcript_segment(segment);
     }
@@ -564,7 +569,17 @@ mod tests {
             confidence: 0.9,
             sequence_id: 1,
             speaker: Some("You".to_string()),
+            source_type: Some("mic".to_string()),
         }
+    }
+
+    #[test]
+    fn transcripts_json_segments_carry_capture_provenance() {
+        let json = serde_json::to_value(segment("hi")).unwrap();
+        assert_eq!(json["source_type"], "mic");
+        let mut unknown = segment("hi");
+        unknown.source_type = None;
+        assert!(serde_json::to_value(unknown).unwrap().get("source_type").is_none());
     }
 
     #[test]

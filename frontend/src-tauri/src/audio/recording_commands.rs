@@ -540,6 +540,7 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
                     } else {
                         Some(update.source.clone())
                     },
+                    source_type: crate::audio::transcription::worker::source_type_of(&update),
                 };
 
                 // Save to recording manager
@@ -814,6 +815,7 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
                     } else {
                         Some(update.source.clone())
                     },
+                    source_type: crate::audio::transcription::worker::source_type_of(&update),
                 };
 
                 // Save to recording manager

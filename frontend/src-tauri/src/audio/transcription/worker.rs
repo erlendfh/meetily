@@ -69,6 +69,13 @@ pub struct TranscriptUpdate {
     pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
 }
 
+/// The update's capture device as a stored `source_type`, or None when it is
+/// missing or not a known track.
+pub fn source_type_of(update: &TranscriptUpdate) -> Option<String> {
+    crate::diarization::source_tracks::SourceTrack::from_db(&update.source_type)
+        .map(|track| track.as_db().to_string())
+}
+
 fn should_emit_transcript(transcript: &str, _confidence: Option<f32>) -> bool {
     let trimmed = transcript.trim();
     if trimmed.is_empty() {
@@ -701,5 +708,21 @@ mod tests {
         assert!(should_emit_transcript("You.", Some(0.9)));
         assert!(should_emit_transcript("thanks", None));
         assert!(!should_emit_transcript("   ", Some(0.9)));
+    }
+
+    #[test]
+    fn saved_segment_provenance_comes_from_the_update_source_type() {
+        let update = |source_type: &str| -> super::TranscriptUpdate {
+            serde_json::from_value(serde_json::json!({
+                "text": "hi", "timestamp": "12:00:00", "source": "Speaker 2",
+                "source_type": source_type, "sequence_id": 1, "chunk_start_time": 0.0,
+                "is_partial": false, "confidence": 0.9, "audio_start_time": 0.0,
+                "audio_end_time": 1.0, "duration": 1.0,
+            }))
+            .unwrap()
+        };
+        assert_eq!(super::source_type_of(&update("mic")).as_deref(), Some("mic"));
+        assert_eq!(super::source_type_of(&update("system")).as_deref(), Some("system"));
+        assert_eq!(super::source_type_of(&update("")), None);
     }
 }
