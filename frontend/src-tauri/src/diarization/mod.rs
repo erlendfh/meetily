@@ -20,6 +20,7 @@ pub mod dsp;
 pub mod models;
 pub mod nemotron;
 pub mod online;
+pub mod source_tracks;
 pub mod live_nemotron;
 pub mod voiceprint;
 pub mod voice_profiles;
@@ -1539,6 +1540,8 @@ pub async fn diarize_meeting(
                         audio_end_time: e,
                         duration: d,
                         speaker: spk,
+                        // Only the transcripts.json export is built here; the DB row keeps its provenance.
+                        source_type: None,
                     })
                     .collect();
                 let _ = crate::audio::common::write_transcripts_json(&p, &segments_to_write);
@@ -1721,8 +1724,8 @@ mod tests {
     #[tokio::test]
     async fn label_reruns_preserve_text_timing_and_rollback_as_a_unit() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE transcripts(id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT CHECK(speaker != 'invalid'))").execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO transcripts VALUES ('a','m','Hello. 世界! Second turn.',1.25,9.5,'Guest'),('a-split-1','m','Retain this old row too.',9.5,12.0,'Guest'),('other','other','Private other meeting',0,1,'Named')").execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE transcripts(id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT CHECK(speaker != 'invalid'), source_type TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,audio_start_time,audio_end_time,speaker) VALUES ('a','m','Hello. 世界! Second turn.',1.25,9.5,'Guest'),('a-split-1','m','Retain this old row too.',9.5,12.0,'Guest'),('other','other','Private other meeting',0,1,'Named')").execute(&pool).await.unwrap();
         for label in ["Speaker 1", "You + Speaker 2"] {
             persist_speaker_labels(&pool,"m",vec![("a".into(),Some(label.into())),("other".into(),Some(label.into()))]).await.unwrap();
         }

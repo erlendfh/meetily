@@ -18,12 +18,14 @@ export interface Transcript {
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
   speaker?: string;           // Speaker label: "You" (mic) or "Guest" (system audio)
+  source_type?: 'mic' | 'system'; // Capture device; unlike `speaker`, never changed by diarization
 }
 
 export interface TranscriptUpdate {
   text: string;
   timestamp: string; // Wall-clock time for reference
   source: string;
+  source_type?: 'mic' | 'system';
   sequence_id: number;
   chunk_start_time: number; // Legacy field
   is_partial: boolean;

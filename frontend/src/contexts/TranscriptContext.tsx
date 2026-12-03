@@ -8,6 +8,7 @@ import { useRecordingState } from './RecordingStateContext';
 import { transcriptService } from '@/services/transcriptService';
 import { recordingService } from '@/services/recordingService';
 import { indexedDBService } from '@/services/indexedDBService';
+import { transcriptSourceType } from '@/lib/transcript-source';
 import { isUserSpeaker, speakerColorIndexMap, speakerKey } from '@/utils/speakerUtils';
 import { activeSpeakerMeeting, editedSpeaker, persistSpeakerRename, persistTurnSpeaker } from '@/lib/live-speaker-edits';
 
@@ -295,6 +296,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             audio_end_time: update.audio_end_time,
             duration: update.duration,
             speaker: effectiveSpeaker,
+            source_type: transcriptSourceType(update),
           };
 
           // Add to buffer
@@ -410,6 +412,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       audio_end_time: update.audio_end_time,
       duration: update.duration,
       speaker: effectiveSpeaker,
+      source_type: transcriptSourceType(update),
     };
 
     setTranscripts(prev => {

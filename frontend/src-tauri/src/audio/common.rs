@@ -261,6 +261,8 @@ pub(crate) fn create_transcript_segments(
                 // Import/retranscribe path: no live capture, so no speaker
                 // hint exists; offline diarization can label these later.
                 speaker: None,
+                // Retranscription fills this per track; imports stay NULL (one mixed file).
+                source_type: None,
             })
         })
         .collect()
@@ -470,6 +472,7 @@ mod tests {
             audio_end_time: Some(18.88),
             duration: Some(3.91),
             speaker: Some("You".to_string()),
+            source_type: None,
         }];
 
         write_transcripts_json(dir.path(), &segments).unwrap();

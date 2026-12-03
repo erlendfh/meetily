@@ -24,6 +24,7 @@
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
+use crate::diarization::source_tracks::SourceTrack;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::state::AppState;
 use log::{error, info, warn};
@@ -49,6 +50,10 @@ pub struct TranscriptUpdate {
     pub text: String,
     pub timestamp: String, // Wall-clock time for reference (e.g., "14:30:05")
     pub source: String,
+    /// Capture device ("mic" / "system"). Unlike `source` (a speaker label that
+    /// diarization may replace), this is durable provenance saved with the row.
+    #[serde(default)]
+    pub source_type: String,
     pub sequence_id: u64,
     pub chunk_start_time: f64, // Legacy field, kept for compatibility
     pub is_partial: bool,
@@ -196,6 +201,12 @@ pub fn start_transcription_task<R: Runtime>(
                         let nemotron_remote = matches!(chunk.device_type, crate::audio::recording_state::DeviceType::System)
                             && crate::diarization::live_nemotron::active();
                         let profile_samples = nemotron_remote.then(|| chunk.data.clone());
+                        // Durable provenance: read from the capture device before any
+                        // diarization relabels `chunk_source`. Mixed chunks are skipped below.
+                        let chunk_source_type = match &chunk.device_type {
+                            crate::audio::recording_state::DeviceType::Microphone => SourceTrack::Mic.as_db(),
+                            _ => SourceTrack::System.as_db(),
+                        };
                         let mut chunk_source = match &chunk.device_type {
                                 crate::audio::recording_state::DeviceType::Microphone => {
                                     // Still feed the online diarizer so it learns the
@@ -293,6 +304,7 @@ pub fn start_transcription_task<R: Runtime>(
                                             text: transcript,
                                             timestamp: format_current_timestamp(), // Wall-clock for reference
                                             source: chunk_source.clone(),
+                                            source_type: chunk_source_type.to_string(),
                                             sequence_id,
                                             chunk_start_time: chunk_timestamp, // Legacy compatibility
                                             is_partial,

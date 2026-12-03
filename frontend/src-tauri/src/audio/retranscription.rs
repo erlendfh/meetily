@@ -6,6 +6,7 @@ use super::common::{create_transcript_segments, split_segment_at_silence, write_
 use super::constants::AUDIO_EXTENSIONS;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
 use crate::database::models::DateTimeUtc;
+use crate::diarization::source_tracks::SourceTrack;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
@@ -594,6 +595,18 @@ async fn run_retranscription<R: Runtime>(
     let mut segments =
         create_source_labeled_segments(&all_transcripts, &speaker_hints, recording_started_at)?;
 
+    // Provenance follows the capture track, captured before the manual-name
+    // overlay below renames "Guest" rows to a person. Parallel to `segments`.
+    let source_types: Vec<Option<SourceTrack>> = speaker_hints
+        .iter()
+        .map(|hint| match hint {
+            Some("You") => Some(SourceTrack::Mic),
+            Some("Guest") => Some(SourceTrack::System),
+            _ => None,
+        })
+        .collect();
+    debug_assert_eq!(source_types.len(), segments.len());
+
     if !manual_ranges.is_empty() {
         for segment in &mut segments {
             // Keep mic audio deterministically as "You"
@@ -649,10 +662,10 @@ async fn run_retranscription<R: Runtime>(
         .await
         .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
 
-    for segment in &segments {
+    for (segment, source_type) in segments.iter().zip(&source_types) {
         sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker, source_type)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&segment.id)
         .bind(&meeting_id)
@@ -662,6 +675,7 @@ async fn run_retranscription<R: Runtime>(
         .bind(segment.audio_end_time)
         .bind(segment.duration)
         .bind(&segment.speaker)
+        .bind(source_type.map(SourceTrack::as_db))
         .execute(&mut *tx)
         .await
         .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
