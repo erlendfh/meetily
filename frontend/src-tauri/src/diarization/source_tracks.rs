@@ -26,11 +26,30 @@ impl SourceTrack {
     }
 }
 
+/// True for one " + "-separated label component the app generates for a
+/// remote voice: "Guest", "Unknown" or "Speaker <digits>" (trimmed,
+/// case-insensitive). "You" is deliberately not one of them.
+pub fn is_generated_remote_part(part: &str) -> bool {
+    let part = part.trim().to_ascii_lowercase();
+    if part == "guest" || part == "unknown" {
+        return true;
+    }
+    part.strip_prefix("speaker ")
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// Infers provenance from a speaker label. Valid only for labels written
-/// before this feature, while mic rows always carried a lone "You" component;
-/// it is the Rust mirror of the backfill in
-/// `migrations/20261203000000_add_transcript_source_type.sql`. Never use it at
-/// save or rerun time: a mic row can legitimately be labelled "Speaker 2".
+/// before this feature; it is the Rust mirror of the backfill in
+/// `migrations/20261203000000_add_transcript_source_type.sql` (keep the two
+/// in sync). Never use it at save or rerun time: a mic row can legitimately be
+/// labelled "Speaker 2".
+///
+/// - a lone "You" is the microphone;
+/// - a label made only of generated remote components ("Guest", "Unknown",
+///   "Speaker N") is system audio;
+/// - anything else is unknown: the pre-feature UI let a person rename a "You"
+///   line to "Bob", so a typed name says nothing about the track, and "You"
+///   plus another speaker is an overlap.
 pub fn source_from_label(label: Option<&str>) -> Option<SourceTrack> {
     let label = label?.trim();
     if label.is_empty() {
@@ -39,10 +58,10 @@ pub fn source_from_label(label: Option<&str>) -> Option<SourceTrack> {
     if label.eq_ignore_ascii_case("you") {
         return Some(SourceTrack::Mic);
     }
-    if label.split(" + ").any(|part| part.trim().eq_ignore_ascii_case("you")) {
-        return None;
+    if label.split(" + ").all(is_generated_remote_part) {
+        return Some(SourceTrack::System);
     }
-    Some(SourceTrack::System)
+    None
 }
 
 use super::{DiarizationResult, DiarizationSegment};
@@ -414,8 +433,16 @@ mod tests {
         assert_eq!(source_from_label(Some("You + Speaker 2")), None);
         assert_eq!(source_from_label(Some("Speaker 1 + You")), None);
         assert_eq!(source_from_label(Some("Guest")), Some(SourceTrack::System));
-        assert_eq!(source_from_label(Some("Alice + Speaker 3")), Some(SourceTrack::System));
-        assert_eq!(source_from_label(Some("Youssef")), Some(SourceTrack::System));
+        assert_eq!(source_from_label(Some("Unknown")), Some(SourceTrack::System));
+        assert_eq!(source_from_label(Some("Speaker 1 + Speaker 2")), Some(SourceTrack::System));
+        assert_eq!(source_from_label(Some("guest + speaker 12")), Some(SourceTrack::System));
+        // A pre-feature UI could rename a "You" line, so a name is not provenance.
+        assert_eq!(source_from_label(Some("Alice + Speaker 3")), None);
+        assert_eq!(source_from_label(Some("Youssef")), None);
+        assert_eq!(source_from_label(Some("Bob")), None);
+        assert_eq!(source_from_label(Some("You + Guest")), None);
+        assert_eq!(source_from_label(Some("Speaker ")), None);
+        assert_eq!(source_from_label(Some("Speaker 2b")), None);
         assert_eq!(source_from_label(Some("  ")), None);
         assert_eq!(source_from_label(None), None);
     }
@@ -500,13 +527,23 @@ mod tests {
         let pool = memory_pool().await;
         sqlx::query("CREATE TABLE transcripts(id TEXT PRIMARY KEY, meeting_id TEXT, speaker TEXT)")
             .execute(&pool).await.unwrap();
-        let cases: [(&str, Option<&str>, Option<&str>); 6] = [
+        let cases: [(&str, Option<&str>, Option<&str>); 16] = [
             ("a", Some("You"), Some("mic")),
             ("b", Some("You + Speaker 2"), None),
             ("c", Some("Guest"), Some("system")),
-            ("d", Some("Alice + Speaker 3"), Some("system")),
-            ("e", Some("Youssef"), Some("system")),
+            ("d", Some("Alice + Speaker 3"), None),
+            ("e", Some("Youssef"), None),
             ("f", None, None),
+            ("g", Some("Speaker 1 + Speaker 2"), Some("system")),
+            ("h", Some("Unknown"), Some("system")),
+            ("i", Some(" guest + speaker 12 "), Some("system")),
+            ("j", Some("Bob"), None),
+            ("k", Some("You + Guest"), None),
+            ("l", Some("Speaker "), None),
+            ("m", Some("Speaker 2b"), None),
+            ("n", Some(""), None),
+            ("o", Some(" YOU "), Some("mic")),
+            ("p", Some("Guest + Speaker 3 + Unknown"), Some("system")),
         ];
         for (id, speaker, _) in cases {
             sqlx::query("INSERT INTO transcripts(id, meeting_id, speaker) VALUES (?, 'm', ?)")
