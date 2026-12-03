@@ -126,7 +126,7 @@ recording_commands.rs: start command
               -> VAD speech turns -> transcription queue
         -> persist mic/system source tracks and mixed playback audio
      -> transcription/worker.rs: transcribe each source's speech turn
-        -> microphone: Pyannote anchor/Speaker N; Nemotron selected: You (post-call Identify Speakers diarizes mic voices and picks You by voiceprint)
+        -> microphone: Pyannote anchor/Speaker N (a voiceprint-seeded anchor is confirmed or moved by the first embedded mic turn); Nemotron selected: You (post-call Identify Speakers diarizes mic voices and picks You by voiceprint)
         -> Pyannote selected: online embedding/centroid speaker matching
         -> Nemotron selected: query streaming timeline by turn start + duration
         -> transcript-update event
@@ -215,7 +215,11 @@ Nemotron is Auto-detect only; manual counts belong to Pyannote. Rerunning speake
 identification must preserve transcript text, row identity, and timestamps.
 Read [PR34_NEMOTRON.md](PR34_NEMOTRON.md) before changing that contract. Per-track
 labeling, `source_type`, and voiceprint choice of `You` are in
-[LOCAL_MULTI_SPEAKER.md](LOCAL_MULTI_SPEAKER.md).
+[LOCAL_MULTI_SPEAKER.md](LOCAL_MULTI_SPEAKER.md). That note also covers the
+track-aware paths outside diarization: retranscription stores each segment's
+capture track and keeps manual names on their track, and "Learn voice" embeds the
+track (`mic.mp4`/`system.mp4`) the person was named on. Rows that no cluster
+overlaps keep `You`/`Guest` but lose a stale `Speaker N`.
 
 Frontend post-call sequencing lives in
 `frontend/src/components/MeetingDetails/PostCallProcessingWorker.tsx`, owned above

@@ -29,24 +29,47 @@ mic.mp4 + system.mp4 (meeting folder)
 If `mic.mp4`/`system.mp4` are absent, the mixed recording is diarized once. There
 is then no layout, rows are labeled without a track filter, the user cluster is
 `result.user_speaker` or else the cluster overlapping saved "You" rows the most,
-and no profile names are applied. This is the behavior that existed before.
+and no profile names are applied. User selection and filtering work as before
+this feature, but labeling now goes through the shared `SpeakerNaming`/`label_rows`
+path, so generic numbers are contiguous over the non-user clusters that appear
+("Speaker 1, Speaker 2, ...") rather than the raw cluster index plus one.
 
 A rerun changes labels only. Transcript text, row identity and timestamps are
 preserved (`label_reruns_preserve_text_timing_and_rollback_as_a_unit`). Rows
 labeled with a person's name are kept as is. Rows with no usable timing lose
-their label; rows that no voice overlaps keep the label they had.
+their label. Rows that no voice overlaps keep "You" or "Guest", but a generated
+"Speaker N" (or a combination containing one) is cleared to NULL: it was
+numbered by the live session or an earlier run and would collide with this
+run's numbering (`survives_without_overlap`,
+`no_overlap_clears_generated_speaker_numbers_but_keeps_you_and_guest`).
+
+With Pyannote and a manual total `k >= 2`, the microphone is diarized uncapped
+(the threshold decides how many people share it) and the system track gets
+`max(k - mic_voices, 1)` speakers. The total is therefore a hint, not an exact
+count: it can exceed `k` when the mic finds more voices than expected.
+`k = 1` ("just me") pins the mic to one voice and skips the system track.
 
 ## `source_type` contract
 
 `transcripts.source_type` is `'mic'`, `'system'` or NULL (unknown).
 
 - Set by the recording save path and retranscription, from the capture device.
-- Backfilled once by migration `20261203000000_add_transcript_source_type.sql`,
-  which applies the old label rule (mirrored by `source_from_label`): a lone
-  "You" is `mic`, a label containing "You" plus another speaker is NULL, any other
-  non-empty label is `system`. That rule is valid only for labels written before
-  this feature. It is never applied at save or rerun time, because a mic row may
-  now be labeled "Speaker 3".
+- Backfilled once by migration `20261203000000_add_transcript_source_type.sql`
+  (mirrored by `source_from_label`, cross-checked by
+  `migration_backfills_source_type_with_the_same_rule`):
+  - a lone "You" (trimmed, case-insensitive) is `mic`;
+  - a label whose every " + " component is generated ("Guest", "Unknown" or
+    "Speaker <digits>") is `system`;
+  - anything else is NULL. That covers typed names, because the pre-feature
+    UI could rename a "You" line to "Bob", and "You" plus another speaker,
+    which is an overlap.
+  The rule is valid only for labels written before this feature. It is never
+  applied at save or rerun time, because a mic row may now be labeled
+  "Speaker 3". The migration is pinned to LF in `.gitattributes` so its sqlx
+  checksum is the same on every platform.
+- Live saves take it from the capture device (`TranscriptUpdate.source_type`),
+  including transcript recovery from IndexedDB (`useTranscriptRecovery.ts`) and
+  the live meeting folder's `transcripts.json` (`recording_saver::TranscriptSegment`).
 - Diarization never writes it. NULL means unknown and the row is labeled without
   a track filter (all clusters compete), so an ambiguous "You + Speaker 2" row
   stays ambiguous across reruns instead of being narrowed to one track.
@@ -73,12 +96,29 @@ and `truncate(3)` apply unchanged.
 Enrollment keeps the existing gate: at least 3 embeddings that agglomerative
 clustering at `DEFAULT_THRESHOLD` joins into one cluster. A missing WeSpeaker
 model, missing voiceprint or embedding failure never fails the rerun; it falls
-back and logs.
+back and logs. Enrollment runs inside the diarization task, before the labels
+are persisted, so a rerun whose label save then fails has still updated the
+voiceprint. The voiceprint deduplicates by meeting id: a meeting enrolls at most
+once, so rerunning it neither strengthens nor corrects what it contributed.
 
-Manual-name matching (carrying a typed name to the cluster that spoke those
-rows) skips every "You" cluster. With a layout, a name heard on rows of a known
-track only matches clusters on that track; rows with NULL source count toward
-any cluster.
+Speaker embeddings for both tracks come from `voice_profiles::cluster_embeddings`,
+which cuts long segments into windows of up to 15 s (`embedding_windows`) and
+keeps at most `MATCH_TURNS` (8) vectors per cluster. That windowing applies to
+system-track named-profile matching as well, so system matching differs from
+before this feature. One long monologue can fill most of a cluster's
+`MATCH_TURNS`, so the centroid can rest on a single stretch of speech.
+
+Manual-name matching (`match_manual_names`, carrying a typed name to the cluster
+that spoke those rows) skips every "You" cluster. With a layout, a name heard on
+rows of a known track only matches clusters on that track; rows with NULL source
+count toward any cluster.
+
+"Learn voice" (`voice_profiles::meeting_share`, used by both
+`enroll_voice_profile` and `enroll_person_voice`) embeds the track the person
+was named on: `mic.mp4` when their rows' labelled speech is mostly on `mic`,
+otherwise `system.mp4` (NULL counts as system; a tie keeps system). Only other
+speech on the same track spoils a clear turn (`learning_track`, `clear_turns`).
+A missing track file is reported as an error and no profile is written.
 
 ## Unchanged
 
@@ -95,40 +135,68 @@ With the Pyannote engine, `diarization/online.rs` labels microphone turns throug
 the same live matcher as system turns, so an in-room colleague gets their own
 "Speaker N" (or a matched profile name) instead of "You".
 
-- Who is "You": a single `user_anchor`, set by `resolve_user_anchor`. With an
-  enrolled voiceprint it is speaker 0 from `start()`. Without one, the first
-  speaker actually assigned on the mic path (an embedded segment) becomes the
-  anchor. It never changes during the call. This replaces the old mic-ratio
-  heuristic, which stops working once colleagues also arrive on the mic. The
-  rule is deliberately stable rather than smart; the post-call pass relabels
-  with the whole recording.
-- The system path skips the anchor centroid. Short or failed-embedding mic
-  segments reuse the last mic speaker and never set the anchor; with no mic
-  speaker yet they return `None` and the worker falls back to "You".
+- Who is "You": a single `user_anchor`, owned by `resolve_user_anchor`.
+  - Without a voiceprint, the first speaker actually assigned on the mic path
+    (an embedded segment) becomes the anchor and is fixed at once.
+  - With an enrolled voiceprint, `start()` seeds speaker 0 as a *provisional*
+    anchor. The first embedded mic turn decides it. If it matched speaker 0, the
+    anchor is confirmed. Otherwise the anchor moves to that turn's speaker and is
+    fixed. So a solo user whose voiceprint misses (a different microphone or
+    room) is not "Speaker N" for the whole call.
+  - Once confirmed, it never changes during the call. This replaces the old
+    mic-ratio heuristic, which stops working once colleagues also arrive on the
+    mic. The rule is deliberately stable rather than smart; the post-call pass
+    relabels with the whole recording.
+- The system path skips the anchor centroid and never sets or confirms the
+  anchor. Short or failed-embedding segments reuse the last speaker of their own
+  path and never set the anchor. With no speaker on that path yet they return
+  `None`, and the worker falls back to "You" (mic) or "Guest" (system); a system
+  fragment never borrows a mic speaker.
 - Profile names are matched for every non-anchor speaker on both paths; the
   anchor never gets one.
 - `TranscriptUpdate.source_type` still comes from the capture device, independent
   of the label.
 - Live Nemotron is unchanged: mic turns stay "You"
   (https://github.com/erlendfh/meetily/issues/2).
-- Limits: the first mic voice is taken as the user without a voiceprint, so if a
-  colleague speaks first they are labeled "You" until the post-call pass.
+- Limits: the anchor follows the first embedded mic turn (with a voiceprint,
+  only when that turn misses speaker 0). It is wrong when:
+  - a colleague speaks first without a voiceprint, or speaks first while the
+    voiceprint misses the user; that colleague is "You" until the post-call
+    pass;
+  - mic bleed or echo of remote audio is the first embedded mic turn
+    (https://github.com/erlendfh/meetily/issues/3); a remote voice can then be
+    anchored as "You".
   Thresholds and `MAX_LIVE_SPEAKERS` are unchanged. Only `resolve_user_anchor`
-  has a unit test; the model-dependent path is not covered by automated tests.
-- Live qualification is pending (needs real people). Record a short meeting with
-  Pyannote and two people on the mic. Check that the second voice gets its own
-  live label, that "You" stays stable, and that the live speakers list
-  (`LivePanel.tsx`, which keys off `isUser` and the "You" label) behaves.
+  has unit tests; the model-dependent path is not covered by automated tests.
+- Live qualification is pending (needs real people). With Pyannote:
+  - Record a short meeting with two people on the mic. Check that the second
+    voice gets its own live label, that "You" stays stable, and that the live
+    speakers list (`LivePanel.tsx`, which keys off `isUser` and the "You" label)
+    behaves.
+  - Record a solo call with an enrolled voiceprint on a different microphone
+    than it was enrolled on. Check that the user reads "You" from their first
+    embedded mic turn, not "Speaker N".
 
 ## Known limits
 
-- Retranscription's manual-name overlay (`retranscription.rs`, around line 600)
-  still skips mic rows, so an in-room colleague's name does not survive a
-  retranscribe. Rerunning Identify Speakers restores it through manual-name
-  matching.
-- The folder `transcripts.json` carries `speaker` only, not `source_type`.
-- The history-reload and recovery save paths write NULL `source_type`, so those
-  rows are labeled unfiltered.
+- Retranscription replaces every row. Each new segment carries its capture
+  track as `source_type` (`track_for_hint`). Manual names are carried over by
+  time overlap and stay on their track (`manual_name_for`): a name from an old
+  `mic` row only renames a new mic segment, and a name from an old `system` or
+  NULL-source row only a new system segment. Mixed-audio segments (no track)
+  may take any name. Mic segments that no named mic row overlaps stay "You",
+  so an in-room colleague's name survives only where the new mic segment
+  overlaps their old named row by more than 50 ms. The whole old label is
+  copied (e.g. "Alice + Speaker 3"), not just the name. Identify Speakers does
+  not run automatically afterwards.
+- `transcripts.json` written by retranscription and by Identify Speakers
+  (`audio::common::write_transcripts_json`) carries `speaker` only, not
+  `source_type`. The live meeting folder's `transcripts.json` carries both.
+- `usePaginatedTranscripts.ts` maps saved rows for display only and writes
+  nothing. The live view's reload sync (`TranscriptContext.tsx`, which Stop then
+  saves) and transcript recovery both carry `source_type`. Rows saved before
+  `source_type` existed, and recovered updates that predate the field, are NULL
+  and labeled unfiltered.
 - If two people on one microphone talk over each other, the engine's split mic
   channels may overlap so heavily that no centroid is computed for them; the
   same-voice merge then cannot fire for that channel.
@@ -145,7 +213,17 @@ diarization` from `frontend/src-tauri`):
   `rerun_twice_keeps_track_assignment`, `ambiguous_row_stays_unknown_across_reruns`,
   `named_row_is_preserved`,
   `unlabeled_overlap_keeps_existing_label_and_bad_timing_clears_it`,
+  `no_overlap_clears_generated_speaker_numbers_but_keeps_you_and_guest`,
+  `manual_name_heard_on_mic_never_names_a_system_cluster`,
+  `manual_name_with_unknown_source_may_name_any_cluster`,
   `label_reruns_preserve_text_timing_and_rollback_as_a_unit`.
+- `online.rs`: `voiceprint_seeds_a_provisional_anchor_zero`,
+  `seeded_anchor_is_confirmed_when_first_mic_turn_matches_zero`,
+  `seeded_anchor_moves_to_first_mic_speaker_when_it_is_new`,
+  `later_mic_turns_never_move_a_confirmed_anchor`,
+  `first_mic_speaker_becomes_anchor_without_voiceprint`.
+- `voice_profiles.rs`: `a_voice_is_learned_from_the_track_it_was_named_on`,
+  `only_voices_on_the_same_track_spoil_a_clear_turn`.
 - `source_tracks.rs`: `single_mic_voice_is_you_and_enrolls`,
   `voiceprint_selects_every_matching_cluster`,
   `no_voiceprint_picks_busiest_and_merges_same_voice`,
@@ -158,6 +236,17 @@ diarization` from `frontend/src-tauri`):
   `label_rule_matches_pre_feature_provenance`,
   `migration_backfills_source_type_with_the_same_rule`,
   `save_without_source_type_stores_null`.
+
+In `frontend/src-tauri/src/audio/`: `retranscription.rs`
+(`speaker_hints_map_to_capture_tracks`,
+`labeled_segments_carry_their_track_and_reject_misaligned_hints`,
+`manual_names_overlay_only_onto_the_same_track`,
+`overlay_keeps_hint_labels_where_no_name_applies`), `recording_saver.rs`
+(`transcripts_json_segments_carry_capture_provenance`) and
+`transcription/worker.rs` (`saved_segment_provenance_comes_from_the_update_source_type`).
+The one-line recovery mapping in `useTranscriptRecovery.ts` has no automated
+test; `transcriptSourceType` itself is covered by
+`frontend/tests/lib/transcript-source.test.ts`.
 
 The removed `apply_source_track_hint` (which forced "You" onto every row that
 already said "You") and its tests no longer exist.
@@ -172,6 +261,16 @@ Build the app and rerun Identify Speakers on:
 
 - (a) a real solo-microphone meeting;
 - (b) a real meeting with at least two people on the microphone.
+
+Also check, on real recordings:
+
+- (c) retranscribe a meeting where an in-room colleague was named on mic rows;
+  their name should stay on the overlapping new mic segments and never move to
+  system rows;
+- (d) "Learn voice" for a colleague named on mic rows; it should learn from
+  `mic.mp4` and then name them on later meetings;
+- (e) live Pyannote: a solo user with an enrolled voiceprint on a different
+  microphone reads "You" from the first embedded mic turn (see "Live recording").
 
 Run both with Nemotron and with Pyannote. Record before/after label counts, and
 report these two numbers per engine, plus the logged cosines:
