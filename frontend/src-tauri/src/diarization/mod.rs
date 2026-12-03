@@ -984,6 +984,60 @@ fn ensure_wav(path: &Path) -> Result<(PathBuf, bool)> {
     Ok((out, true))
 }
 
+/// Diarizes the mic and system files independently and merges them into one
+/// speaker space (see `source_tracks::merge_track_results`). Takes decoded wav
+/// paths; the caller owns temp-file cleanup. The mic is clustered like any other
+/// track so several voices in the room stay distinct.
+fn diarize_dual_tracks(
+    mic_wav: &Path,
+    system_wav: &Path,
+    engine: &str,
+    num_speakers: Option<usize>,
+    threshold: Option<f32>,
+) -> Result<(DiarizationResult, source_tracks::TrackLayout)> {
+    // "Just me": the system track is skipped, not diarized.
+    let empty_system = |duration: f32| DiarizationResult {
+        segments: Vec::new(),
+        num_speakers: 0,
+        duration,
+        user_speaker: None,
+    };
+
+    if engine.eq_ignore_ascii_case("nemotron") {
+        let config = get_diarization_config();
+        let max_spks = num_speakers.unwrap_or(config.nemotron_max_speakers);
+        let thresh = threshold.unwrap_or(config.nemotron_threshold);
+        let model_path = diarization_user_model_dir().join(nemotron::NEMOTRON_MODEL_FILENAME);
+        let mut nemotron_model = nemotron::NemotronDiarizationModel::new(&model_path, max_spks, thresh)?;
+
+        let (mic_samples, mic_sr) = dsp::read_wav(mic_wav)?;
+        let mic_result = nemotron_model.diarize(&mic_samples, mic_sr)?;
+
+        // Streaming state would otherwise carry mic speakers into the system file.
+        nemotron_model.reset_streaming_state();
+        let system_result = if num_speakers == Some(1) {
+            empty_system(mic_result.duration)
+        } else {
+            let (sys_samples, sys_sr) = dsp::read_wav(system_wav)?;
+            nemotron_model.diarize(&sys_samples, sys_sr)?
+        };
+        return Ok(source_tracks::merge_track_results(mic_result, system_result));
+    }
+
+    let model_dir = diarization_model_dir();
+    let just_me = num_speakers == Some(1);
+    // A manual total of 1 pins the mic to one voice; otherwise the threshold
+    // decides how many people share the microphone.
+    let mic_result = diarize_file_with_models(mic_wav, &model_dir, if just_me { Some(1) } else { None }, threshold)?;
+    let system_result = if just_me {
+        empty_system(mic_result.duration)
+    } else {
+        let remote = source_tracks::remote_count_for(num_speakers, mic_result.num_speakers);
+        diarize_file_with_models(system_wav, &model_dir, remote, threshold)?
+    };
+    Ok(source_tracks::merge_track_results(mic_result, system_result))
+}
+
 /// Diarize a meeting's recording and assign "Speaker N" labels to its transcript segments.
 #[tauri::command]
 pub async fn diarize_meeting(
@@ -1026,7 +1080,6 @@ pub async fn diarize_meeting(
     };
     log::info!("🧑‍🤝‍🧑 Diarizing meeting {} with {} using {}", meeting_id, selected_engine, source.display());
 
-    let voiceprint_source = meeting_id.clone();
     let engine_for_blocking = selected_engine.clone();
     let (result, used_source_tracks, profile_names) = tokio::task::spawn_blocking(move || -> Result<(DiarizationResult, bool, std::collections::HashMap<usize, String>)> {
         let parent = source.parent().map(Path::to_path_buf);
@@ -1051,150 +1104,20 @@ pub async fn diarize_meeting(
                     }
                 };
 
-                let dual_result = (|| -> Result<DiarizationResult> {
-                    let remote_count = num_speakers.map(|k| k.saturating_sub(1).max(1));
-
-                    if engine_for_blocking.eq_ignore_ascii_case("nemotron") {
-                        let config = get_diarization_config();
-                        let max_spks = num_speakers.unwrap_or(config.nemotron_max_speakers);
-                        let thresh = threshold.unwrap_or(config.nemotron_threshold);
-                        let model_path = diarization_user_model_dir().join(nemotron::NEMOTRON_MODEL_FILENAME);
-                        let mut nemotron_model = nemotron::NemotronDiarizationModel::new(&model_path, max_spks, thresh)?;
-
-                        let (mic_samples, mic_sr) = dsp::read_wav(&mic_wav)?;
-                        let mic_result = nemotron_model.diarize(&mic_samples, mic_sr)?;
-
-                        nemotron_model.reset_streaming_state();
-                        let system_result = if num_speakers == Some(1) {
-                            DiarizationResult {
-                                segments: Vec::new(),
-                                num_speakers: 0,
-                                duration: mic_result.duration,
-                                user_speaker: None,
-                            }
-                        } else {
-                            let (sys_samples, sys_sr) = dsp::read_wav(&system_wav)?;
-                            nemotron_model.diarize(&sys_samples, sys_sr)?
-                        };
-
-                        let mut segments: Vec<DiarizationSegment> = mic_result
-                            .segments
-                            .into_iter()
-                            .map(|mut s| {
-                                s.speaker = 0;
-                                s
-                            })
-                            .collect();
-                        segments.extend(system_result.segments.into_iter().map(|mut s| {
-                            s.speaker += 1;
-                            s
-                        }));
-                        segments.sort_by(|a, b| {
-                            a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-
-                        let snapshot = segments.clone();
-                        for seg in &mut segments {
-                            if snapshot.iter().any(|other| {
-                                other.speaker != seg.speaker
-                                    && other.start < seg.end
-                                    && other.end > seg.start
-                            }) {
-                                seg.overlapped = true;
-                            }
-                        }
-
-                        let num_remote = system_result.num_speakers;
-                        let duration = mic_result.duration.max(system_result.duration);
-                        return Ok(DiarizationResult {
-                            segments,
-                            num_speakers: 1 + num_remote,
-                            duration,
-                            user_speaker: Some(0),
-                        });
-                    }
-
-                    // Pyannote dual track path
-                    let model_dir = diarization_model_dir();
-                    let mic_embeddings = embeddings_for_debug(&mic_wav, &model_dir).ok();
-
-                    let mic_result = diarize_file_with_models(&mic_wav, &model_dir, Some(1), threshold)?;
-                    let system_result = if num_speakers == Some(1) {
-                        DiarizationResult {
-                            segments: Vec::new(),
-                            num_speakers: 0,
-                            duration: mic_result.duration,
-                            user_speaker: None,
-                        }
-                    } else {
-                        diarize_file_with_models(&system_wav, &model_dir, remote_count, threshold)?
-                    };
-                    if let Some(embeddings) = mic_embeddings {
-                        let labels = clustering::agglomerative(
-                            &embeddings,
-                            None,
-                            DEFAULT_THRESHOLD,
-                        );
-                        let one_consistent_voice = embeddings.len() >= 3
-                            && labels.iter().copied().max().unwrap_or(0) == 0;
-                        if one_consistent_voice {
-                            if let Err(error) = voiceprint::update_from_embeddings(
-                                &embeddings,
-                                &voiceprint_source,
-                            ) {
-                                log::warn!("Could not update user voiceprint: {error}");
-                            }
-                        } else {
-                            log::info!(
-                                "Skipping voiceprint enrollment: mic track was not one consistent voice"
-                            );
-                        }
-                    }
-
-                    // Speaker 0 is always You; remote speakers begin at 1.
-                    let mut segments: Vec<DiarizationSegment> = mic_result
-                        .segments
-                        .into_iter()
-                        .map(|mut s| {
-                            s.speaker = 0;
-                            s
-                        })
-                        .collect();
-                    segments.extend(system_result.segments.into_iter().map(|mut s| {
-                        s.speaker += 1;
-                        s
-                    }));
-                    segments.sort_by(|a, b| {
-                        a.start
-                            .partial_cmp(&b.start)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-
-                    // Cross-track overlap means local + remote speech at once.
-                    let snapshot = segments.clone();
-                    for seg in &mut segments {
-                        if snapshot.iter().any(|other| {
-                            other.speaker != seg.speaker
-                                && other.start < seg.end
-                                && other.end > seg.start
-                        }) {
-                            seg.overlapped = true;
-                        }
-                    }
-
-                    let num_remote = system_result.num_speakers;
-                    let duration = mic_result.duration.max(system_result.duration);
-                    Ok(DiarizationResult {
-                        segments,
-                        num_speakers: 1 + num_remote,
-                        duration,
-                        user_speaker: Some(0),
-                    })
-                })();
+                let dual_result = diarize_dual_tracks(
+                    &mic_wav,
+                    &system_wav,
+                    &engine_for_blocking,
+                    num_speakers,
+                    threshold,
+                );
 
                 let profile_names = match &dual_result {
-                    Ok(result) => match voice_profiles::match_offline_speakers(&system_wav, &result.segments.iter()
-                        .filter(|segment| segment.speaker != 0).cloned().collect::<Vec<_>>()) {
+                    // Only system-track clusters are matched against the system wav.
+                    // Temporary: Task 4 replaces this with per-track matching.
+                    Ok((result, layout)) => match voice_profiles::match_offline_speakers(&system_wav, &result.segments.iter()
+                        .filter(|segment| layout.track_of(segment.speaker) == source_tracks::SourceTrack::System)
+                        .cloned().collect::<Vec<_>>()) {
                         Ok(names) => names,
                         Err(error) => {
                             log::warn!("Named voice matching unavailable for offline diarization: {error}");
@@ -1209,7 +1132,7 @@ pub async fn diarize_meeting(
                 if system_temp {
                     let _ = std::fs::remove_file(&system_wav);
                 }
-                return dual_result.map(|result| (result, true, profile_names));
+                return dual_result.map(|(result, _layout)| (result, true, profile_names));
             }
         }
 

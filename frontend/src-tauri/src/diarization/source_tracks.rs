@@ -45,7 +45,7 @@ pub fn source_from_label(label: Option<&str>) -> Option<SourceTrack> {
     Some(SourceTrack::System)
 }
 
-use super::DiarizationSegment;
+use super::{DiarizationResult, DiarizationSegment};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Speaker-index ownership after the mic and system files are diarized
@@ -65,6 +65,71 @@ impl TrackLayout {
             SourceTrack::System
         }
     }
+}
+
+/// Remote-speaker count for the system file when the user fixed a total of `k`
+/// speakers: whatever the mic track did not already account for, at least one.
+/// Callers only invoke it for `k >= 2`; `Some(1)` means "just me" and skips the
+/// system track entirely.
+pub fn remote_count_for(num_speakers: Option<usize>, mic_voices: usize) -> Option<usize> {
+    num_speakers.map(|k| k.saturating_sub(mic_voices).max(1))
+}
+
+/// Concatenates independently diarized mic and system results into one speaker
+/// space (mic clusters first). Engines may return sparse cluster indices, so each
+/// track is compacted separately, ordered by first appearance, before the system
+/// indices are offset. `user_speaker` stays `None`: which mic cluster is the
+/// user is decided later, not here.
+pub fn merge_track_results(
+    mic: DiarizationResult,
+    system: DiarizationResult,
+) -> (DiarizationResult, TrackLayout) {
+    fn compact(segments: Vec<DiarizationSegment>) -> (Vec<DiarizationSegment>, usize) {
+        let mut first_start: BTreeMap<usize, f32> = BTreeMap::new();
+        for s in &segments {
+            let e = first_start.entry(s.speaker).or_insert(s.start);
+            if s.start < *e {
+                *e = s.start;
+            }
+        }
+        let mut order: Vec<(usize, f32)> = first_start.into_iter().collect();
+        // Stable sort: equal starts keep ascending original index.
+        order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let remap: HashMap<usize, usize> =
+            order.iter().enumerate().map(|(i, (spk, _))| (*spk, i)).collect();
+        let count = remap.len();
+        let segments = segments
+            .into_iter()
+            .map(|mut s| {
+                s.speaker = remap[&s.speaker];
+                s
+            })
+            .collect();
+        (segments, count)
+    }
+
+    let duration = mic.duration.max(system.duration);
+    let (mut segments, mic_speakers) = compact(mic.segments);
+    let (system_segments, system_speakers) = compact(system.segments);
+    segments.extend(system_segments.into_iter().map(|mut s| {
+        s.speaker += mic_speakers;
+        s
+    }));
+    segments.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Same-speaker overlap is not overlap; cross-track speech at once is.
+    let snapshot = segments.clone();
+    for seg in &mut segments {
+        seg.overlapped = snapshot
+            .iter()
+            .any(|o| o.speaker != seg.speaker && o.start < seg.end && o.end > seg.start);
+    }
+
+    let layout = TrackLayout { mic_speakers, total_speakers: mic_speakers + system_speakers };
+    (
+        DiarizationResult { segments, num_speakers: layout.total_speakers, duration, user_speaker: None },
+        layout,
+    )
 }
 
 /// Speakers (ascending) heard in the row `[start, end]` seconds. When the row's
@@ -212,6 +277,25 @@ mod tests {
 
     fn seg(start: f32, end: f32, speaker: usize) -> DiarizationSegment {
         DiarizationSegment { start, end, speaker, overlapped: false }
+    }
+
+    #[test]
+    fn merge_compacts_sparse_channels_mic_first() {
+        let mic = DiarizationResult { segments: vec![seg(5.0, 6.0, 3), seg(1.0, 2.0, 1)], num_speakers: 4, duration: 10.0, user_speaker: None };
+        let sys = DiarizationResult { segments: vec![seg(1.5, 3.0, 2)], num_speakers: 3, duration: 12.0, user_speaker: None };
+        let (merged, layout) = merge_track_results(mic, sys);
+        assert_eq!((layout.mic_speakers, layout.total_speakers), (2, 3));
+        let spk: Vec<(f32, usize, bool)> = merged.segments.iter().map(|s| (s.start, s.speaker, s.overlapped)).collect();
+        assert_eq!(spk, vec![(1.0, 0, true), (1.5, 2, true), (5.0, 1, false)]);
+        assert_eq!((merged.num_speakers, merged.duration, merged.user_speaker), (3, 12.0, None));
+    }
+
+    #[test]
+    fn remote_count_splits_manual_total() {
+        assert_eq!(remote_count_for(Some(3), 2), Some(1));
+        assert_eq!(remote_count_for(Some(5), 1), Some(4));
+        assert_eq!(remote_count_for(Some(2), 4), Some(1));
+        assert_eq!(remote_count_for(None, 2), None);
     }
 
     #[test]
