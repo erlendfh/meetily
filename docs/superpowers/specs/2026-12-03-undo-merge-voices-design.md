@@ -177,7 +177,8 @@ cannot all survive. Rules:
   inserted for the new labels, linked to the same people.
 - Merges between generated voices (`Speaker 2` into `Speaker 4`) are dropped:
   their numbers no longer mean the same thing. Undo for them is gone after a
-  rerun. The UI hides it.
+  rerun. The UI hides it. Carrying such merges over when the old and new
+  clusters map cleanly is deferred to erlendfh/meetily#5.
 - **Retranscription** (`audio/retranscription.rs`) deletes and re-inserts the
   meeting's transcript rows. It must also delete their `transcript_voices` rows.
   The track-aware name overlay (`ManualNameRange` / `apply_manual_names`) reads
@@ -197,12 +198,35 @@ Live merges and renames are stored in localStorage
 `frontend/src/lib/live-speaker-edits.ts`) and baked into labels when the meeting
 is saved.
 
-- **v1:** undo during the call removes the alias. After save, the meeting gets
-  voices from its saved labels (the same rule as backfill), so a merge made
-  during the call cannot be undone after it.
-- **Open question:** whether to replay aliases at save as real voice merges
-  (`merged_into_id`), so that live merges can also be undone later. This needs
-  the save path to write unmerged labels plus the alias list.
+The two kinds of edit map directly onto the voice model. `aliases` records
+whole-meeting renames and merges (`from` → `to`, already flattened so there are
+no chains), and `turns` records single-line reassignments by sequence number.
+The native labels on the lines are never changed during the call.
+
+**Live merges are replayed when the meeting is saved, so they can be undone
+after the call** like any other merge:
+
+- The save (`transcript.rs` save, and the recovery save through
+  `recording_saver` / `useTranscriptRecovery`) receives the native label for
+  each line, plus the meeting's `aliases` and `turns`. It no longer receives
+  labels with the edits baked in.
+- The save creates voices for the native labels and `transcript_voices` with
+  those as `detected_voice_id`. It then replays the aliases. If `to` names
+  another voice in the meeting, the alias becomes a merge
+  (`merged_into_id`, `merge_kind = 'voice'`, `merged_at` = save time). If it
+  doesn't, the alias renames the `from` voice, and a name that is a person is
+  linked by `ensure_label_identity`. Each `turns` entry becomes
+  `assigned_voice_id` on that line's slots (and creates the voice if needed).
+- Then the cache is computed. It must equal what `editedSpeaker` showed
+  during the call, and a test checks that.
+- Undo during the call still removes the alias from localStorage. After the
+  save, the alias list is cleared, and the meeting's "Recent merges" list
+  offers the undo instead.
+- Older saves and meetings saved before this change have only baked labels,
+  and get voices by the backfill rule.
+
+This changes the save interface, so it ships in phase 2, together with the
+Undo UI. Until then, phase 1 saves voices from the baked labels.
 
 ## Migration and backfill
 
@@ -251,8 +275,8 @@ the repair.
    explicit deletes. Readers still read the view or `transcripts.speaker`.
 2. **Readers and UI.** Move readers to `meeting_voices`: `action_item.rs:143`,
    `group.rs:372`, `voice_profiles.rs:421/437/537`, `diarization/mod.rs:1302`.
-   Add the Undo toast and the "Recent merges" list. Update the live
-   aliases if the open question above is decided.
+   Add the Undo toast and the "Recent merges" list. Replay live
+   aliases and turns at save (see Live meetings).
 3. **Drop the view** once nothing reads `person_speakers`.
 
 Each phase is releasable on its own.
@@ -289,7 +313,12 @@ Native (`database/repositories/person.rs` and diarization tests):
   database repairs and migrates to head.
 
 Frontend (separate Bun invocations, as the map requires for mock-heavy groups):
-the Undo toast, the "Recent merges" list, and live in-call undo.
+the Undo toast, the "Recent merges" list, live in-call undo, and that a saved
+live meeting's cache equals what `editedSpeaker` showed during the call
+(rename, merge, merge into a renamed voice, and a turn reassignment).
+
+Native: a save with aliases and turns produces undoable merges and
+reassignments; a recovery save produces the same result.
 
 ## Affected files
 
@@ -310,7 +339,9 @@ the Undo toast, the "Recent merges" list, and live in-call undo.
 - `frontend/src-tauri/src/lib.rs` (register new commands)
 - `frontend/src/app/meeting-details/page-content.tsx`,
   `frontend/src/contexts/TranscriptContext.tsx`,
-  `frontend/src/lib/live-speaker-edits.ts`
+  `frontend/src/lib/live-speaker-edits.ts`,
+  `frontend/src/hooks/useTranscriptRecovery.ts` (phase 2: send native labels,
+  aliases and turns at save)
 - `docs/DATABASE_SCHEMA.md`, `docs/DEVELOPMENT_MAP.md`, `ARCHITECTURE.md`
 
 ## Out of scope
@@ -321,11 +352,13 @@ the Undo toast, the "Recent merges" list, and live in-call undo.
 - Splitting one voice into two (the opposite of a wrong cluster). Reassignment
   per line is the workaround.
 
-## Open questions
+## Decisions on earlier open questions (2026-12-03)
 
-1. Live merges: in-call undo only (v1), or replay aliases as voice merges at
-   save?
-2. Should a rerun keep a generated-to-generated merge when both voices map
-   cleanly onto new clusters? (This design drops it.)
-3. Is the `transcripts.speaker` cache kept for good, or do readers move to the
-   voice tables eventually? This design keeps it.
+1. **Live merges:** they are replayed as voice merges when the meeting is
+   saved, so they can be undone after the call (see Live meetings). This ships
+   in phase 2.
+2. **Generated merges on rerun:** dropped for now. Carrying them over is
+   deferred to erlendfh/meetily#5.
+3. **`transcripts.speaker`:** kept for good as a cache. Readers that only
+   display labels keep reading it. The coverage test keeps it consistent with
+   the voice tables.
