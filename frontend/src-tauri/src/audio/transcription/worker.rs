@@ -2,19 +2,24 @@
 //! transcript lines, which are emitted to the UI as `transcript-update` events.
 //!
 //! ## Where the input comes from
-//! Segments arrive from `AudioPipeline` and are **mixed** mic+system audio at
-//! 16 kHz. Their `device_type` is a placeholder and carries no speaker
-//! information — see the pipeline module docs.
+//! Segments arrive from `AudioPipeline` at 16 kHz, one capture track each: the
+//! microphone and system audio have separate VADs, and `device_type`
+//! (`Microphone` / `System`) is the real capture device. It becomes the row's
+//! durable `source_type`; the mixed stream is for the recording only and is
+//! never transcribed — see the pipeline module docs.
 //!
 //! ## Speaker labelling
 //! Each segment is labelled before being emitted:
 //!
-//! 1. **Live diarization** (preferred) — `crate::diarization::online` embeds the
-//!    segment and matches it against voices heard so far, yielding
-//!    "Speaker 1/2/3". Active only when the diarization models are installed.
-//! 2. **Capture-source fallback** — reads `device_type`, which for mixed audio
-//!    can only ever produce "You". Retained purely so transcripts still carry
-//!    some label without the models.
+//! 1. **Live diarization** (preferred) — with the Pyannote engine,
+//!    `crate::diarization::online` embeds the segment and matches it against
+//!    voices heard so far. Both tracks are labelled: the user's anchor speaker
+//!    (enrolled voiceprint, else the first mic voice) is "You", and other
+//!    voices, including in-room colleagues on the microphone, become
+//!    "Speaker N" or a matched profile name.
+//! 2. **Fallback** — microphone chunks are "You" when live Pyannote is inactive
+//!    or live Nemotron is selected (mic voices are not diarized live there; see
+//!    issue #2), and system chunks are "Guest".
 //!
 //! The label travels to the frontend as `TranscriptUpdate.source`, which
 //! `TranscriptContext` maps onto `Transcript.speaker` for rendering. Running the
@@ -24,6 +29,7 @@
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::AudioChunk;
+use crate::diarization::source_tracks::SourceTrack;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::state::AppState;
 use log::{error, info, warn};
@@ -49,6 +55,10 @@ pub struct TranscriptUpdate {
     pub text: String,
     pub timestamp: String, // Wall-clock time for reference (e.g., "14:30:05")
     pub source: String,
+    /// Capture device ("mic" / "system"). Unlike `source` (a speaker label that
+    /// diarization may replace), this is durable provenance saved with the row.
+    #[serde(default)]
+    pub source_type: String,
     pub sequence_id: u64,
     pub chunk_start_time: f64, // Legacy field, kept for compatibility
     pub is_partial: bool,
@@ -57,6 +67,13 @@ pub struct TranscriptUpdate {
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
     pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+}
+
+/// The update's capture device as a stored `source_type`, or None when it is
+/// missing or not a known track.
+pub fn source_type_of(update: &TranscriptUpdate) -> Option<String> {
+    crate::diarization::source_tracks::SourceTrack::from_db(&update.source_type)
+        .map(|track| track.as_db().to_string())
 }
 
 fn should_emit_transcript(transcript: &str, _confidence: Option<f32>) -> bool {
@@ -188,23 +205,35 @@ pub fn start_transcription_task<R: Runtime>(
                             // Speaker label for this segment.
                             //
                             // Dual-path STT (AudioPipeline) sends mic and system as
-                            // separate chunks with a real `device_type`. Mic audio is
-                            // always the local user → "You" (UI substitutes their
-                            // display name). System audio is remote parties →
-                            // diarize into Speaker N when models are available.
+                            // separate chunks with a real `device_type`. With live
+                            // Pyannote both are diarized: the user's anchor on the mic
+                            // is "You" (UI substitutes their display name), other
+                            // in-room voices and remote voices are "Speaker N" or a
+                            // matched profile name. Otherwise mic chunks fall back to
+                            // "You" and system chunks to "Guest" (or Nemotron labels).
                             crate::audio::common::mark_stt_activity();
                         let nemotron_remote = matches!(chunk.device_type, crate::audio::recording_state::DeviceType::System)
                             && crate::diarization::live_nemotron::active();
                         let profile_samples = nemotron_remote.then(|| chunk.data.clone());
+                        // Durable provenance: read from the capture device before any
+                        // diarization relabels `chunk_source`. Mixed chunks are skipped below.
+                        let chunk_source_type = match &chunk.device_type {
+                            crate::audio::recording_state::DeviceType::Microphone => SourceTrack::Mic.as_db(),
+                            _ => SourceTrack::System.as_db(),
+                        };
                         let mut chunk_source = match &chunk.device_type {
                                 crate::audio::recording_state::DeviceType::Microphone => {
-                                    // Still feed the online diarizer so it learns the
-                                    // user's voice embedding for later offline refine.
-                                    let _ = crate::diarization::online::assign_speaker(
+                                    // The user's anchor is "You"; other in-room voices
+                                    // get Speaker N. `None` (Pyannote inactive, live
+                                    // Nemotron selected, or no mic voice yet) stays "You".
+                                    match crate::diarization::online::assign_speaker(
                                         &chunk.data,
                                         true,
-                                    );
-                                    "You".to_string()
+                                    ) {
+                                        Some(s) if s.is_user => "You".to_string(),
+                                        Some(s) => s.profile_name.unwrap_or_else(|| format!("Speaker {}", s.index + 1)),
+                                        None => "You".to_string(),
+                                    }
                                 }
                                 crate::audio::recording_state::DeviceType::System => {
                                     match crate::diarization::online::assign_speaker(
@@ -293,6 +322,7 @@ pub fn start_transcription_task<R: Runtime>(
                                             text: transcript,
                                             timestamp: format_current_timestamp(), // Wall-clock for reference
                                             source: chunk_source.clone(),
+                                            source_type: chunk_source_type.to_string(),
                                             sequence_id,
                                             chunk_start_time: chunk_timestamp, // Legacy compatibility
                                             is_partial,
@@ -678,5 +708,21 @@ mod tests {
         assert!(should_emit_transcript("You.", Some(0.9)));
         assert!(should_emit_transcript("thanks", None));
         assert!(!should_emit_transcript("   ", Some(0.9)));
+    }
+
+    #[test]
+    fn saved_segment_provenance_comes_from_the_update_source_type() {
+        let update = |source_type: &str| -> super::TranscriptUpdate {
+            serde_json::from_value(serde_json::json!({
+                "text": "hi", "timestamp": "12:00:00", "source": "Speaker 2",
+                "source_type": source_type, "sequence_id": 1, "chunk_start_time": 0.0,
+                "is_partial": false, "confidence": 0.9, "audio_start_time": 0.0,
+                "audio_end_time": 1.0, "duration": 1.0,
+            }))
+            .unwrap()
+        };
+        assert_eq!(super::source_type_of(&update("mic")).as_deref(), Some("mic"));
+        assert_eq!(super::source_type_of(&update("system")).as_deref(), Some("system"));
+        assert_eq!(super::source_type_of(&update("")), None);
     }
 }

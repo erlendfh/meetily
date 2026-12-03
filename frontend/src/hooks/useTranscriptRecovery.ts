@@ -13,6 +13,7 @@ import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-pref
 import { toast } from 'sonner';
 import { announceChange } from '@/lib/workspace-api';
 import { editedSpeaker } from '@/lib/live-speaker-edits';
+import { transcriptSourceType } from '@/lib/transcript-source';
 
 interface AudioRecoveryStatus {
   status: string; // "success" | "partial" | "failed" | "none"
@@ -177,6 +178,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         duration: (t as any).duration,
         // IndexedDB stores the live event shape (`source`); map it to speaker.
         speaker: editedSpeaker(meetingId, t.sequenceId ?? index, (t as any).speaker ?? (t as any).source ?? undefined),
+        // IndexedDB keeps the raw update, including its capture provenance.
+        source_type: transcriptSourceType(t as any),
       }));
 
       // 6. Save to backend database using existing save utilities

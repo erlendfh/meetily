@@ -162,7 +162,7 @@ fn l2_normalize(v: &mut [f32]) {
     }
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let mut s = 0f32;
     for i in 0..n {

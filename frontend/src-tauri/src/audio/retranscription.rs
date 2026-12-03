@@ -6,6 +6,7 @@ use super::common::{create_transcript_segments, split_segment_at_silence, write_
 use super::constants::AUDIO_EXTENSIONS;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
 use crate::database::models::DateTimeUtc;
+use crate::diarization::source_tracks::SourceTrack;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::parakeet_engine::ParakeetEngine;
 use crate::state::AppState;
@@ -244,17 +245,100 @@ fn is_manual_speaker_label(label: &str) -> bool {
     !is_generated
 }
 
+/// Capture track behind a source's speaker hint: the "You" hint is only ever
+/// given to `mic.mp4` and "Guest" to `system.mp4` (see
+/// `find_retranscription_sources`); the mixed file has no hint and no track.
+fn track_for_hint(hint: Option<&str>) -> Option<SourceTrack> {
+    match hint {
+        Some("You") => Some(SourceTrack::Mic),
+        Some("Guest") => Some(SourceTrack::System),
+        _ => None,
+    }
+}
+
+/// Builds the new rows, each carrying its hint label and its capture track
+/// (`source_type`) on the segment itself, so provenance cannot drift from the
+/// row it belongs to. Errors on a length mismatch; callers run this before the
+/// DELETE, so a bug here cannot drop rows.
 fn create_source_labeled_segments(
     transcripts: &[(String, f64, f64)],
     speaker_hints: &[Option<&str>],
     recording_started_at: DateTime<Utc>,
 ) -> Result<Vec<crate::api::TranscriptSegment>> {
-    debug_assert_eq!(transcripts.len(), speaker_hints.len());
+    if transcripts.len() != speaker_hints.len() {
+        return Err(anyhow!(
+            "Internal error: {} transcripts but {} speaker hints",
+            transcripts.len(),
+            speaker_hints.len()
+        ));
+    }
     let mut segments = create_transcript_segments(transcripts, recording_started_at)?;
     for (segment, speaker_hint) in segments.iter_mut().zip(speaker_hints) {
         segment.speaker = speaker_hint.map(str::to_string);
+        segment.source_type = track_for_hint(*speaker_hint).map(|t| t.as_db().to_string());
     }
     Ok(segments)
+}
+
+/// A manually named row of the transcript being replaced. Times are seconds
+/// from the recording start; `track` is the row's stored `source_type`
+/// (None = unknown).
+struct ManualNameRange {
+    start: f64,
+    end: f64,
+    name: String,
+    track: Option<SourceTrack>,
+}
+
+/// Name to carry onto a new segment `[start, end]` (seconds) on `track`, from
+/// the old row it overlaps most (by more than 50 ms). Names stay on their
+/// track: a mic segment only takes names from old mic rows, a system segment
+/// from old system or unknown-source rows (pre-feature rows were system unless
+/// they said "You"). A mixed-audio segment (no track) may take any name.
+fn manual_name_for(
+    track: Option<SourceTrack>,
+    start: f64,
+    end: f64,
+    ranges: &[ManualNameRange],
+) -> Option<String> {
+    if end <= start {
+        return None;
+    }
+    let mut best: Option<&ManualNameRange> = None;
+    let mut best_overlap = 0.0f64;
+    for range in ranges {
+        let eligible = match track {
+            Some(SourceTrack::Mic) => range.track == Some(SourceTrack::Mic),
+            Some(SourceTrack::System) => range.track != Some(SourceTrack::Mic),
+            None => true,
+        };
+        if !eligible {
+            continue;
+        }
+        let overlap = (end.min(range.end) - start.max(range.start)).max(0.0);
+        if overlap > best_overlap {
+            best_overlap = overlap;
+            best = Some(range);
+        }
+    }
+    best.filter(|_| best_overlap > 0.05).map(|range| range.name.clone())
+}
+
+/// Renames new segments to the manual name that covered them before the
+/// retranscribe. Labels only; `source_type` stays the capture track.
+fn apply_manual_names(segments: &mut [crate::api::TranscriptSegment], ranges: &[ManualNameRange]) {
+    if ranges.is_empty() {
+        return;
+    }
+    for segment in segments.iter_mut() {
+        let (Some(start), Some(end)) = (segment.audio_start_time, segment.audio_end_time) else {
+            continue;
+        };
+        let track = segment.source_type.as_deref().and_then(SourceTrack::from_db);
+        if let Some(name) = manual_name_for(track, start, end, ranges) {
+            segment.speaker = Some(name);
+        }
+    }
 }
 
 /// Internal function to run retranscription
@@ -563,71 +647,35 @@ async fn run_retranscription<R: Runtime>(
     let recording_started_at = crate::api::recording_started_at_from_folder(&meeting_folder_path)
         .unwrap_or(stored_recording_start.0);
 
-    // Load existing transcripts before deleting them to preserve any manually assigned speaker names
-    let existing_transcripts: Vec<(Option<f64>, Option<f64>, Option<String>)> = sqlx::query_as(
-        "SELECT audio_start_time, audio_end_time, speaker FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC",
+    // Load existing transcripts before deleting them to preserve any manually
+    // assigned speaker names, with each row's capture track.
+    let existing_transcripts: Vec<(Option<f64>, Option<f64>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT audio_start_time, audio_end_time, speaker, source_type FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC",
     )
     .bind(&meeting_id)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
 
-    let manual_ranges: Vec<(f64, f64, String)> = existing_transcripts
+    let manual_ranges: Vec<ManualNameRange> = existing_transcripts
         .into_iter()
-        .filter_map(|(s_opt, e_opt, spk_opt)| {
+        .filter_map(|(s_opt, e_opt, spk_opt, source_type)| {
             let spk = spk_opt?;
-            if is_manual_speaker_label(&spk) {
-                let s = s_opt?;
-                let e = e_opt?;
-                if e > s {
-                    Some((s, e, spk))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            let (start, end) = (s_opt?, e_opt?);
+            (is_manual_speaker_label(&spk) && end > start).then(|| ManualNameRange {
+                start,
+                end,
+                name: spk,
+                track: source_type.as_deref().and_then(SourceTrack::from_db),
+            })
         })
         .collect();
 
-    // Reconstructed timestamps must remain stable across repeated runs.
+    // Reconstructed timestamps must remain stable across repeated runs. Each
+    // segment carries its capture track as `source_type`.
     let mut segments =
         create_source_labeled_segments(&all_transcripts, &speaker_hints, recording_started_at)?;
-
-    if !manual_ranges.is_empty() {
-        for segment in &mut segments {
-            // Keep mic audio deterministically as "You"
-            let is_mic = segment
-                .speaker
-                .as_deref()
-                .map(|s| s.eq_ignore_ascii_case("you"))
-                .unwrap_or(false);
-            if is_mic {
-                continue;
-            }
-            if let (Some(seg_start), Some(seg_end)) =
-                (segment.audio_start_time, segment.audio_end_time)
-            {
-                if seg_end <= seg_start {
-                    continue;
-                }
-                let mut best_name: Option<String> = None;
-                let mut best_overlap: f64 = 0.0;
-                for (ms, me, name) in &manual_ranges {
-                    let overlap = (seg_end.min(*me) - seg_start.max(*ms)).max(0.0);
-                    if overlap > best_overlap {
-                        best_overlap = overlap;
-                        best_name = Some(name.clone());
-                    }
-                }
-                if let Some(name) = best_name {
-                    if best_overlap > 0.05 {
-                        segment.speaker = Some(name);
-                    }
-                }
-            }
-        }
-    }
+    apply_manual_names(&mut segments, &manual_ranges);
 
     let mut conn = pool.acquire().await.map_err(|e| anyhow!("DB error: {}", e))?;
     let mut tx = sqlx::Connection::begin(&mut *conn)
@@ -651,8 +699,8 @@ async fn run_retranscription<R: Runtime>(
 
     for segment in &segments {
         sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker, source_type)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&segment.id)
         .bind(&meeting_id)
@@ -662,6 +710,7 @@ async fn run_retranscription<R: Runtime>(
         .bind(segment.audio_end_time)
         .bind(segment.duration)
         .bind(&segment.speaker)
+        .bind(&segment.source_type)
         .execute(&mut *tx)
         .await
         .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
@@ -1271,6 +1320,82 @@ mod tests {
         assert_eq!(segments[1].speaker.as_deref(), Some("Guest"));
         assert_eq!(segments[0].audio_start_time, Some(14.97));
         assert_eq!(segments[0].timestamp, "2026-08-30T12:00:14.970Z");
+    }
+
+    #[test]
+    fn speaker_hints_map_to_capture_tracks() {
+        assert_eq!(track_for_hint(Some("You")), Some(SourceTrack::Mic));
+        assert_eq!(track_for_hint(Some("Guest")), Some(SourceTrack::System));
+        assert_eq!(track_for_hint(None), None);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
+        std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
+        let sources = find_retranscription_sources(dir.path(), &dir.path().join("audio.mp4"));
+        let tracks: Vec<_> = sources.iter().map(|s| track_for_hint(s.speaker_hint)).collect();
+        assert_eq!(tracks, vec![Some(SourceTrack::Mic), Some(SourceTrack::System)]);
+    }
+
+    #[test]
+    fn labeled_segments_carry_their_track_and_reject_misaligned_hints() {
+        let transcripts = vec![
+            ("Local".to_string(), 0.0, 1_000.0),
+            ("Remote".to_string(), 1_000.0, 2_000.0),
+            ("Mixed".to_string(), 2_000.0, 3_000.0),
+        ];
+        let segments = create_source_labeled_segments(
+            &transcripts,
+            &[Some("You"), Some("Guest"), None],
+            test_recording_start(),
+        )
+        .unwrap();
+        let sources: Vec<_> = segments.iter().map(|s| s.source_type.as_deref()).collect();
+        assert_eq!(sources, vec![Some("mic"), Some("system"), None]);
+
+        // A length mismatch is an error before any row is deleted, not a silent drop.
+        assert!(create_source_labeled_segments(&transcripts, &[Some("You")], test_recording_start()).is_err());
+    }
+
+    fn manual(start: f64, end: f64, name: &str, track: Option<SourceTrack>) -> ManualNameRange {
+        ManualNameRange { start, end, name: name.to_string(), track }
+    }
+
+    #[test]
+    fn manual_names_overlay_only_onto_the_same_track() {
+        let ranges = vec![
+            manual(0.0, 4.0, "Bob", Some(SourceTrack::Mic)),
+            manual(0.0, 4.0, "Alice", Some(SourceTrack::System)),
+            manual(10.0, 14.0, "Carol", None),
+        ];
+        // A mic segment takes only names from mic rows.
+        assert_eq!(manual_name_for(Some(SourceTrack::Mic), 0.0, 4.0, &ranges).as_deref(), Some("Bob"));
+        assert_eq!(manual_name_for(Some(SourceTrack::Mic), 10.0, 14.0, &ranges), None);
+        // A system segment takes names from system or unknown-source rows.
+        assert_eq!(manual_name_for(Some(SourceTrack::System), 0.0, 4.0, &ranges).as_deref(), Some("Alice"));
+        assert_eq!(manual_name_for(Some(SourceTrack::System), 10.0, 14.0, &ranges).as_deref(), Some("Carol"));
+        // A mixed-audio segment (no track) keeps the old any-range behaviour.
+        assert_eq!(manual_name_for(None, 10.0, 14.0, &ranges).as_deref(), Some("Carol"));
+        // Bad timing or a negligible overlap names nothing.
+        assert_eq!(manual_name_for(Some(SourceTrack::Mic), 4.0, 4.0, &ranges), None);
+        assert_eq!(manual_name_for(Some(SourceTrack::Mic), 3.98, 6.0, &ranges), None);
+    }
+
+    #[test]
+    fn overlay_keeps_hint_labels_where_no_name_applies() {
+        let transcripts = vec![
+            ("Local".to_string(), 0.0, 4_000.0),
+            ("Remote".to_string(), 0.0, 4_000.0),
+        ];
+        let mut segments = create_source_labeled_segments(
+            &transcripts,
+            &[Some("You"), Some("Guest")],
+            test_recording_start(),
+        )
+        .unwrap();
+        apply_manual_names(&mut segments, &[manual(0.0, 4.0, "Bob", Some(SourceTrack::Mic))]);
+        let labels: Vec<_> = segments.iter().map(|s| s.speaker.as_deref()).collect();
+        assert_eq!(labels, vec![Some("Bob"), Some("Guest")]);
+        // Provenance is untouched by the overlay.
+        assert_eq!(segments[0].source_type.as_deref(), Some("mic"));
     }
 
     #[test]

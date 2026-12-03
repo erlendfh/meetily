@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use sqlx::SqlitePool;
 
 use super::models::DiarizationModels;
+use super::source_tracks::SourceTrack;
 
 const MODEL: &str = "wespeaker-resnet34-LM/lda-128";
 const MATCH_THRESHOLD: f32 = 0.80;
@@ -181,36 +182,51 @@ pub fn name_live_nemotron_turn(label: &str, samples: &[f32]) -> Option<String> {
 /// Compare clean, non-overlapping system-track turns for each diarized remote
 /// channel. The caller keeps all unnamed channels and original timestamps.
 pub fn match_offline_speakers(track: &Path, segments: &[super::DiarizationSegment]) -> Result<HashMap<usize, String>> {
-    let profiles = load_for_matching()?;
-    if profiles.is_empty() { return Ok(HashMap::new()); }
+    if load_for_matching()?.is_empty() { return Ok(HashMap::new()); }
+    names_for_embeddings(&cluster_embeddings(track, segments)?)
+}
+
+/// Embeds up to `MATCH_TURNS` clean windows per speaker of one track. Segments
+/// overlapped by another speaker of the same track are skipped; long ones are
+/// cut into windows (see `source_tracks::embedding_windows`).
+pub fn cluster_embeddings(track: &Path, segments: &[super::DiarizationSegment]) -> Result<HashMap<usize, Vec<Vec<f32>>>> {
     let audio = crate::audio::decoder::decode_audio_file(track)?.to_whisper_format();
     let mut models = DiarizationModels::load(&super::diarization_model_dir())?;
     let mut vectors: HashMap<usize, Vec<Vec<f32>>> = HashMap::new();
     for segment in segments {
-        let duration = segment.end - segment.start;
-        // Cross-track overlap with the local mic does not contaminate the
-        // separate system file. Only another remote channel makes it unsafe.
-        let remote_overlap = segments.iter().any(|other| other.speaker != segment.speaker
+        // Cross-track overlap does not contaminate the separate file. Only
+        // another channel on the same track makes it unsafe.
+        let overlapped = segments.iter().any(|other| other.speaker != segment.speaker
             && other.start < segment.end && other.end > segment.start);
-        if remote_overlap || !(2.0..=15.0).contains(&duration) { continue; }
-        let entries = vectors.entry(segment.speaker).or_default();
-        if entries.len() >= MATCH_TURNS { continue; }
-        let first = (segment.start * 16_000.0) as usize;
-        let last = (segment.end * 16_000.0) as usize;
-        if first >= last || last > audio.len() { continue; }
-        if let Ok(vector) = models.embed(&audio[first..last]) {
-            if vector.len() == 128 { entries.push(vector); }
+        if overlapped { continue; }
+        for (start, end) in super::source_tracks::embedding_windows(segment.start, segment.end) {
+            let entries = vectors.entry(segment.speaker).or_default();
+            if entries.len() >= MATCH_TURNS { break; }
+            let first = (start * 16_000.0) as usize;
+            let last = (end * 16_000.0) as usize;
+            if first >= last || last > audio.len() { continue; }
+            if let Ok(vector) = models.embed(&audio[first..last]) {
+                if vector.len() == 128 { entries.push(vector); }
+            }
         }
     }
+    Ok(vectors)
+}
+
+/// Names each speaker whose mean embedding matches a stored profile; speakers
+/// with fewer than two vectors are too uncertain to name.
+pub fn names_for_embeddings(embeddings: &HashMap<usize, Vec<Vec<f32>>>) -> Result<HashMap<usize, String>> {
+    let profiles = load_for_matching()?;
     let mut names = HashMap::new();
-    for (speaker, samples) in vectors {
+    if profiles.is_empty() { return Ok(names); }
+    for (speaker, samples) in embeddings {
         if samples.len() < 2 { continue; }
         let mut mean = vec![0.0f32; 128];
-        for vector in &samples {
+        for vector in samples {
             for (target, value) in mean.iter_mut().zip(vector) { *target += *value; }
         }
         if let Some(profile) = best_match(&mean, &profiles) {
-            names.insert(speaker, profile.name.clone());
+            names.insert(*speaker, profile.name.clone());
         }
     }
     Ok(names)
@@ -318,7 +334,7 @@ impl From<EnrollError> for String {
     }
 }
 
-/// Embeds up to `LEARN_TURNS` clean turns of one meeting's call audio.
+/// Embeds up to `LEARN_TURNS` clean turns from one meeting track (`mic.mp4` or `system.mp4`).
 fn embed_turns(track: &Path, turns: &[(f64, f64)]) -> Result<Vec<Vec<f32>>> {
     let audio = crate::audio::decoder::decode_audio_file(track)?.to_whisper_format();
     let mut models = DiarizationModels::load(&super::diarization_model_dir())?;
@@ -332,6 +348,52 @@ fn embed_turns(track: &Path, turns: &[(f64, f64)]) -> Result<Vec<Vec<f32>>> {
         }
     }
     Ok(vectors)
+}
+
+/// A saved transcript row as voice learning sees it. Seconds from the
+/// recording start; `track` is the row's capture track, with unknown
+/// provenance counted as system audio.
+struct LearnRow {
+    label: String,
+    start: Option<f64>,
+    end: Option<f64>,
+    track: SourceTrack,
+}
+
+fn timed(row: &LearnRow) -> Option<(f64, f64)> {
+    let (start, end) = (row.start?, row.end?);
+    (start.is_finite() && end.is_finite() && end > start).then_some((start, end))
+}
+
+/// Which recorded file holds `speaker`'s voice: the track with more of their
+/// labelled speech. A tie (including no timed rows) keeps the call audio, which
+/// is where named voices lived before the microphone was diarized.
+fn learning_track(rows: &[LearnRow], speaker: &str) -> SourceTrack {
+    let mut mic = 0.0;
+    let mut system = 0.0;
+    for row in rows.iter().filter(|row| row.label == speaker) {
+        if let Some((start, end)) = timed(row) {
+            match row.track {
+                SourceTrack::Mic => mic += end - start,
+                SourceTrack::System => system += end - start,
+            }
+        }
+    }
+    if mic > system { SourceTrack::Mic } else { SourceTrack::System }
+}
+
+/// `speaker`'s turns of 2 to 15 s on `track` with nobody else talking on the
+/// same track. Speech on the other file is not in the audio being embedded, so
+/// it does not spoil a turn.
+fn clear_turns(rows: &[LearnRow], speaker: &str, track: SourceTrack) -> Vec<(f64, f64)> {
+    let on_track = || rows.iter().filter(move |row| row.track == track);
+    let others: Vec<(f64, f64)> = on_track().filter(|row| row.label != speaker).filter_map(timed).collect();
+    on_track()
+        .filter(|row| row.label == speaker)
+        .filter_map(timed)
+        .filter(|(start, end)| *start >= 0.0 && end - start >= 2.0 && end - start <= 15.0)
+        .filter(|(start, end)| !others.iter().any(|(other_start, other_end)| other_start < end && other_end > start))
+        .collect()
 }
 
 /// One meeting's share of a named speaker's voice, with the contact it
@@ -380,23 +442,32 @@ async fn meeting_share(
     let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
         .bind(meeting_id).fetch_optional(pool).await.map_err(failed)?.flatten();
     let folder = folder.ok_or_else(|| Meeting("This meeting has no saved audio.".into()))?;
-    let track = PathBuf::from(folder).join("system.mp4");
-    if !track.is_file() {
-        return Err(Meeting(
-            "This meeting has no separate call audio to learn from. Recordings made with Save audio on keep it; imported files do not.".into(),
-        ));
-    }
-    let rows: Vec<(String, Option<f64>, Option<f64>)> = sqlx::query_as(
-        "SELECT COALESCE(speaker, ''), audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time",
+    let rows: Vec<(String, Option<f64>, Option<f64>, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(speaker, ''), audio_start_time, audio_end_time, source_type FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time",
     ).bind(meeting_id).fetch_all(pool).await.map_err(failed)?;
-    let others: Vec<(f64, f64)> = rows.iter().filter(|(label, _, _)| label != speaker)
-        .filter_map(|(_, start, end)| Some((start.as_ref()?.to_owned(), end.as_ref()?.to_owned())))
+    let rows: Vec<LearnRow> = rows.into_iter()
+        .map(|(label, start, end, source_type)| LearnRow {
+            label,
+            start,
+            end,
+            // Unknown provenance is treated as call audio, as before tracks were stored.
+            track: source_type.as_deref().and_then(SourceTrack::from_db).unwrap_or(SourceTrack::System),
+        })
         .collect();
-    let clear: Vec<(f64, f64)> = rows.iter().filter(|(label, _, _)| label == speaker)
-        .filter_map(|(_, start, end)| Some((start.as_ref()?.to_owned(), end.as_ref()?.to_owned())))
-        .filter(|(start, end)| start.is_finite() && end.is_finite() && *start >= 0.0 && end - start >= 2.0 && end - start <= 15.0)
-        .filter(|(start, end)| !others.iter().any(|(other_start, other_end)| other_start < end && other_end > start))
-        .collect();
+    let learn_track = learning_track(&rows, speaker);
+    let track = match learn_track {
+        SourceTrack::Mic => PathBuf::from(&folder).join("mic.mp4"),
+        SourceTrack::System => PathBuf::from(&folder).join("system.mp4"),
+    };
+    if !track.is_file() {
+        return Err(Meeting(match learn_track {
+            SourceTrack::Mic => format!(
+                "{name} was named on the microphone, but this meeting has no separate microphone audio to learn from."
+            ),
+            SourceTrack::System => "This meeting has no separate call audio to learn from. Recordings made with Save audio on keep it; imported files do not.".into(),
+        }));
+    }
+    let clear = clear_turns(&rows, speaker, learn_track);
     let turns = spread(&clear, LEARN_TURNS);
     let no_clear_turn = || Meeting(format!(
         "{name} has no clear turn of 2 to 15 seconds, with nobody talking over them, in this meeting."
@@ -488,7 +559,7 @@ pub async fn enroll_person_voice(
             return Err(last_problem);
         }
         return Err(format!(
-            "None of {name}'s last {tried} meetings has clear call audio of them. Learning a voice needs meetings recorded with Save audio on, where they speak for turns of 2 to 15 seconds."
+            "None of {name}'s last {tried} meetings has clear audio of them. Learning a voice needs meetings recorded with Save audio on, where they speak for turns of 2 to 15 seconds."
         ));
     }
     Ok(store_shares(&person_id, &name, shares, meeting_id.is_none())?)
@@ -704,6 +775,45 @@ mod tests {
         assert_eq!(picked.len(), 20);
         assert_eq!((picked[0], picked[19]), (0, 95));
         assert_eq!(spread(&turns[..5], 20).len(), 5);
+    }
+
+    fn learn_row(label: &str, start: f64, end: f64, track: SourceTrack) -> LearnRow {
+        LearnRow { label: label.into(), start: Some(start), end: Some(end), track }
+    }
+
+    #[test]
+    fn a_voice_is_learned_from_the_track_it_was_named_on() {
+        use SourceTrack::{Mic, System};
+        let mic_only = [learn_row("Bob", 0.0, 5.0, Mic), learn_row("You", 6.0, 9.0, Mic)];
+        assert_eq!(learning_track(&mic_only, "Bob"), Mic);
+        let system_only = [learn_row("Alice", 0.0, 5.0, System)];
+        assert_eq!(learning_track(&system_only, "Alice"), System);
+        // Named on both tracks: the one with more labelled speech wins.
+        let both = [learn_row("Bob", 0.0, 3.0, System), learn_row("Bob", 4.0, 12.0, Mic)];
+        assert_eq!(learning_track(&both, "Bob"), Mic);
+        let mostly_system = [learn_row("Bob", 0.0, 9.0, System), learn_row("Bob", 10.0, 12.0, Mic)];
+        assert_eq!(learning_track(&mostly_system, "Bob"), System);
+        // A tie, or no timed rows, keeps the call audio as before.
+        let tie = [learn_row("Bob", 0.0, 4.0, System), learn_row("Bob", 5.0, 9.0, Mic)];
+        assert_eq!(learning_track(&tie, "Bob"), System);
+        assert_eq!(learning_track(&[], "Bob"), System);
+    }
+
+    #[test]
+    fn only_voices_on_the_same_track_spoil_a_clear_turn() {
+        use SourceTrack::{Mic, System};
+        let rows = [
+            learn_row("Bob", 0.0, 5.0, Mic),
+            // Remote speech at the same time is on another file: not overlap.
+            learn_row("Guest", 1.0, 4.0, System),
+            learn_row("Bob", 10.0, 15.0, Mic),
+            // The user talking over Bob on the same microphone is.
+            learn_row("You", 12.0, 13.0, Mic),
+            learn_row("Bob", 20.0, 21.0, Mic),
+            learn_row("Bob", 30.0, 35.0, System),
+        ];
+        assert_eq!(clear_turns(&rows, "Bob", Mic), vec![(0.0, 5.0)]);
+        assert_eq!(clear_turns(&rows, "Bob", System), vec![(30.0, 35.0)]);
     }
 
     #[test]

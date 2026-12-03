@@ -224,6 +224,11 @@ pub struct TranscriptSegment {
     /// at save time silently erases the user's identity from every meeting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
+    /// Capture device that produced the segment ("mic" / "system"). Unlike
+    /// `speaker`, diarization never rewrites it. Absent on recovered
+    /// transcripts that predate the field; stored as NULL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_type: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

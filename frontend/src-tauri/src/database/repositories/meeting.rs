@@ -338,7 +338,8 @@ mod tests {
                 audio_start_time REAL,
                 audio_end_time REAL,
                 duration REAL,
-                speaker TEXT
+                speaker TEXT,
+                source_type TEXT
             )",
         )
         .execute(&pool)
