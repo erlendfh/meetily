@@ -16,6 +16,7 @@
         "width": 1280,
         "height": 760,
         "minWidth": 700,
+        "preventOverflow": true,
         "center": true,
         "resizable": true,
         "fullscreen": false,
