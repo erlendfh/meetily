@@ -1689,7 +1689,9 @@ fn label_rows(
 /// Whether a generated label may stay on a row no cluster overlaps. "You" and
 /// "Guest" are capture-track labels and stay. A "Speaker N" (live or from an
 /// earlier run) is numbered in another speaker space and would collide with
-/// this run's numbering, so it is cleared; so is anything else generated.
+/// this run's numbering, so it is cleared, as is any combination containing
+/// one. (Callers return named labels earlier; `is_named_label` still counts
+/// "Unknown" as named, so it is preserved and never reaches this check.)
 fn survives_without_overlap(label: &str) -> bool {
     label.split(" + ").all(|part| {
         let part = part.trim();

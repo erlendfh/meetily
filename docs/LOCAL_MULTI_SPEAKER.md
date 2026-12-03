@@ -166,6 +166,10 @@ the same live matcher as system turns, so an in-room colleague gets their own
   - mic bleed or echo of remote audio is the first embedded mic turn
     (https://github.com/erlendfh/meetily/issues/3); a remote voice can then be
     anchored as "You".
+  When a seeded anchor moves, the voiceprint centroid (speaker 0) stays as an
+  ordinary mic speaker. A later user turn that is closer to it than to the new
+  anchor (within the mic threshold) reads "Speaker 1" live; the post-call pass
+  relabels it.
   Thresholds and `MAX_LIVE_SPEAKERS` are unchanged. Only `resolve_user_anchor`
   has unit tests; the model-dependent path is not covered by automated tests.
 - Live qualification is pending (needs real people). With Pyannote:
