@@ -2,9 +2,11 @@
 //! transcript lines, which are emitted to the UI as `transcript-update` events.
 //!
 //! ## Where the input comes from
-//! Segments arrive from `AudioPipeline` and are **mixed** mic+system audio at
-//! 16 kHz. Their `device_type` is a placeholder and carries no speaker
-//! information — see the pipeline module docs.
+//! Segments arrive from `AudioPipeline` at 16 kHz, one capture track each: the
+//! microphone and system audio have separate VADs, and `device_type`
+//! (`Microphone` / `System`) is the real capture device. It becomes the row's
+//! durable `source_type`; the mixed stream is for the recording only and is
+//! never transcribed — see the pipeline module docs.
 //!
 //! ## Speaker labelling
 //! Each segment is labelled before being emitted:
@@ -196,10 +198,12 @@ pub fn start_transcription_task<R: Runtime>(
                             // Speaker label for this segment.
                             //
                             // Dual-path STT (AudioPipeline) sends mic and system as
-                            // separate chunks with a real `device_type`. Mic audio is
-                            // always the local user → "You" (UI substitutes their
-                            // display name). System audio is remote parties →
-                            // diarize into Speaker N when models are available.
+                            // separate chunks with a real `device_type`. With live
+                            // Pyannote both are diarized: the user's anchor on the mic
+                            // is "You" (UI substitutes their display name), other
+                            // in-room voices and remote voices are "Speaker N" or a
+                            // matched profile name. Otherwise mic chunks fall back to
+                            // "You" and system chunks to "Guest" (or Nemotron labels).
                             crate::audio::common::mark_stt_activity();
                         let nemotron_remote = matches!(chunk.device_type, crate::audio::recording_state::DeviceType::System)
                             && crate::diarization::live_nemotron::active();

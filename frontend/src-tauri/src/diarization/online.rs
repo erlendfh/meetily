@@ -40,16 +40,18 @@ struct OnlineDiarizer {
     centroids: Vec<Vec<f32>>,
     /// How many segments contributed to each centroid.
     counts: Vec<f32>,
-    /// Last speaker assigned on any path (legacy fallback).
-    last_speaker: usize,
     /// Last speaker heard on the system/remote path only — short remote
     /// fragments should not inherit the local user's cluster.
     last_system_speaker: Option<usize>,
     /// Last speaker heard on the mic path.
     last_mic_speaker: Option<usize>,
-    /// The local user ("You"). Set once by `resolve_user_anchor` and never
-    /// changed, so the live "You" label cannot flip mid-call.
+    /// The local user ("You"), owned by `resolve_user_anchor`. Once
+    /// `anchor_confirmed` it never changes, so the live "You" label cannot flip
+    /// mid-call.
     user_anchor: Option<usize>,
+    /// False while a voiceprint-seeded anchor (speaker 0) still awaits the
+    /// first embedded mic turn.
+    anchor_confirmed: bool,
     /// Whether speaker 0 was seeded from the enrolled voiceprint.
     voiceprint_seeded: bool,
     profiles: Vec<super::voice_profiles::VoiceProfile>,
@@ -100,14 +102,15 @@ pub fn start<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<()> {
             Vec::new()
         }
     };
+    let (user_anchor, anchor_confirmed) = resolve_user_anchor(None, false, 0, false, has_enrolled);
     *guard = Some(OnlineDiarizer {
         models,
         centroids: enrolled.into_iter().collect(),
         counts: if has_enrolled { vec![4.0] } else { Vec::new() },
-        last_speaker: 0,
         last_system_speaker: None,
         last_mic_speaker: has_enrolled.then_some(0),
-        user_anchor: resolve_user_anchor(None, 0, false, has_enrolled),
+        user_anchor,
+        anchor_confirmed,
         voiceprint_seeded: has_enrolled,
         profiles,
         names: if has_enrolled { vec![None] } else { Vec::new() },
@@ -158,9 +161,9 @@ fn live_speaker(d: &OnlineDiarizer, index: usize) -> LiveSpeaker {
 /// are matched against the same centroids; the user's anchor centroid is skipped
 /// on the system path so remote voices are not folded into "You".
 ///
-/// Returns `None` when live diarization isn't running, or for a mic segment too
-/// short/unembeddable to label before any mic voice has been heard, so callers
-/// can fall back to their existing labelling.
+/// Returns `None` when live diarization isn't running, or for a segment too
+/// short/unembeddable to label before any voice has been heard on its path, so
+/// callers can fall back to their capture-track label ("You" / "Guest").
 pub fn assign_speaker(samples: &[f32], mic_dominant: bool) -> Option<LiveSpeaker> {
     let mut guard = ONLINE.lock().ok()?;
     let d = guard.as_mut()?;
@@ -179,10 +182,12 @@ pub fn assign_speaker(samples: &[f32], mic_dominant: bool) -> Option<LiveSpeaker
         }
     };
     let Some(embedding) = embedding else {
+        // Never borrow the other path's speaker: a remote fragment must not
+        // inherit the user's (or an in-room voice's) cluster.
         let index = if mic_dominant {
             d.last_mic_speaker?
         } else {
-            d.last_system_speaker.unwrap_or(d.last_speaker)
+            d.last_system_speaker?
         };
         return Some(live_speaker(d, index));
     };
@@ -203,17 +208,9 @@ pub fn assign_speaker(samples: &[f32], mic_dominant: bool) -> Option<LiveSpeaker
             best = i;
         }
     }
-    // If system audio skipped the only (anchor) centroid, deliberately create a
-    // remote cluster instead of contaminating the user voiceprint centroid.
-    if best_sim == f32::NEG_INFINITY && mic_dominant {
-        for (i, c) in d.centroids.iter().enumerate() {
-            let sim: f32 = embedding.iter().zip(c).map(|(a, b)| a * b).sum();
-            if sim > best_sim {
-                best_sim = sim;
-                best = i;
-            }
-        }
-    }
+    // If the system path skipped the only (anchor) centroid, best_sim stays
+    // -inf and the threshold check below creates a remote cluster instead of
+    // contaminating the user's centroid.
 
     let threshold = if mic_dominant {
         ONLINE_THRESHOLD_MIC
@@ -258,8 +255,13 @@ pub fn assign_speaker(samples: &[f32], mic_dominant: bool) -> Option<LiveSpeaker
     } else {
         d.last_system_speaker = Some(speaker);
     }
-    d.last_speaker = speaker;
-    d.user_anchor = resolve_user_anchor(d.user_anchor, speaker, mic_dominant, d.voiceprint_seeded);
+    (d.user_anchor, d.anchor_confirmed) = resolve_user_anchor(
+        d.user_anchor,
+        d.anchor_confirmed,
+        speaker,
+        mic_dominant,
+        d.voiceprint_seeded,
+    );
     if d.user_anchor != Some(speaker) {
         d.names[speaker] = super::voice_profiles::best_match(&d.centroids[speaker], &d.profiles)
             .map(|profile| profile.name.clone());
@@ -276,47 +278,87 @@ pub fn assign_speaker(samples: &[f32], mic_dominant: bool) -> Option<LiveSpeaker
     Some(live_speaker(d, speaker))
 }
 
-/// Decide which speaker is the local user ("You") on this recording.
+/// Decide which speaker is the local user ("You") on this recording. Returns
+/// `(anchor, confirmed)`; called once at `start()` and after every embedded
+/// assignment (short or failed segments never reach it).
 ///
-/// The anchor is deliberately stable rather than smart: once set it never moves,
-/// so a live "You" label cannot flip mid-call. The post-call pass relabels with
-/// the whole recording. A voiceprint-seeded session anchors speaker 0 from
-/// `start()`; otherwise the first speaker assigned on the mic path wins. The
-/// system path never sets it, and the model's speaker number alone is not identity.
+/// The anchor is deliberately stable rather than smart: once confirmed it never
+/// moves, so a live "You" label cannot flip mid-call. The post-call pass
+/// relabels with the whole recording.
+///
+/// - Without a voiceprint, the first speaker assigned on the mic path becomes
+///   the anchor, confirmed at once.
+/// - With an enrolled voiceprint, `start()` seeds speaker 0 as a provisional
+///   anchor. The first embedded mic turn decides it: if it matched speaker 0
+///   the anchor is confirmed; otherwise (a different microphone or room can
+///   make the user's voice miss the voiceprint) the anchor moves to that turn's
+///   speaker and is then fixed. Without this the solo user would read
+///   "Speaker N" for the whole call.
+///
+/// The system path never sets or confirms it, and the model's speaker number
+/// alone is not identity.
 fn resolve_user_anchor(
     current: Option<usize>,
+    confirmed: bool,
     speaker: usize,
     mic: bool,
     voiceprint_seeded: bool,
-) -> Option<usize> {
-    if current.is_some() {
-        return current;
+) -> (Option<usize>, bool) {
+    if confirmed {
+        return (current, true);
+    }
+    if mic {
+        return (Some(speaker), true);
     }
     if voiceprint_seeded {
-        return Some(0);
+        return (current.or(Some(0)), false);
     }
-    mic.then_some(speaker)
+    (current, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Replays (speaker, is_mic) embedded assignments from a fresh `start()`.
+    fn replay(voiceprint_seeded: bool, turns: &[(usize, bool)]) -> Vec<(Option<usize>, bool)> {
+        let mut state = resolve_user_anchor(None, false, 0, false, voiceprint_seeded);
+        let mut out = vec![state];
+        for &(speaker, mic) in turns {
+            state = resolve_user_anchor(state.0, state.1, speaker, mic, voiceprint_seeded);
+            out.push(state);
+        }
+        out
+    }
+
     #[test]
-    fn voiceprint_anchor_is_fixed() {
-        assert_eq!(resolve_user_anchor(Some(0), 3, true, true), Some(0));
+    fn voiceprint_seeds_a_provisional_anchor_zero() {
+        assert_eq!(replay(true, &[]), vec![(Some(0), false)]);
+        // System turns neither confirm nor move it.
+        assert_eq!(replay(true, &[(2, false)]).last(), Some(&(Some(0), false)));
+    }
+
+    #[test]
+    fn seeded_anchor_is_confirmed_when_first_mic_turn_matches_zero() {
+        assert_eq!(replay(true, &[(0, true)]).last(), Some(&(Some(0), true)));
+    }
+
+    #[test]
+    fn seeded_anchor_moves_to_first_mic_speaker_when_it_is_new() {
+        // Solo user on a different mic: the voiceprint missed, so the first mic
+        // voice (speaker 3) is the user, not "Speaker 4" all call.
+        assert_eq!(replay(true, &[(1, false), (3, true)]).last(), Some(&(Some(3), true)));
+    }
+
+    #[test]
+    fn later_mic_turns_never_move_a_confirmed_anchor() {
+        assert_eq!(replay(true, &[(0, true), (3, true), (4, true)]).last(), Some(&(Some(0), true)));
+        assert_eq!(replay(true, &[(3, true), (0, true), (5, true)]).last(), Some(&(Some(3), true)));
     }
 
     #[test]
     fn first_mic_speaker_becomes_anchor_without_voiceprint() {
-        assert_eq!(resolve_user_anchor(None, 2, false, false), None);
-        assert_eq!(resolve_user_anchor(None, 2, true, false), Some(2));
-        assert_eq!(resolve_user_anchor(Some(2), 4, true, false), Some(2));
-    }
-
-    #[test]
-    fn voiceprint_seeds_anchor_zero_even_if_unset() {
-        assert_eq!(resolve_user_anchor(None, 3, true, true), Some(0));
-        assert_eq!(resolve_user_anchor(None, 3, false, true), Some(0));
+        let states = replay(false, &[(2, false), (2, true), (4, true)]);
+        assert_eq!(states, vec![(None, false), (None, false), (Some(2), true), (Some(2), true)]);
     }
 }
