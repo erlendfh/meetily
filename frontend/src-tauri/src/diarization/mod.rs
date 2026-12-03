@@ -1308,10 +1308,7 @@ pub async fn diarize_meeting(
 
     // Each range remembers its row's capture track (None = unknown) so a name
     // heard on the microphone is only matched to a microphone cluster.
-    let mut manual_speakers_ranges: std::collections::HashMap<
-        String,
-        Vec<(f32, f32, Option<source_tracks::SourceTrack>)>,
-    > = std::collections::HashMap::new();
+    let mut manual_speakers_ranges: ManualRanges = std::collections::HashMap::new();
     for (_, s_opt, e_opt, spk_opt, _, _, source_type) in &rows {
         if let (Some(s), Some(e), Some(spk)) = (s_opt, e_opt, spk_opt) {
             if *e > *s {
@@ -1332,48 +1329,9 @@ pub async fn diarize_meeting(
     }
 
     // Voice cluster index -> manual name (cluster 1 -> "Alice").
-    let mut cluster_to_manual_name: std::collections::HashMap<usize, String> =
-        std::collections::HashMap::new();
-    if !manual_speakers_ranges.is_empty() {
-        let mut cluster_overlaps: Vec<(usize, String, f32)> = Vec::new();
-        for spk in 0..result.num_speakers {
-            if user_speakers.contains(&spk) {
-                continue;
-            }
-            for (name, ranges) in &manual_speakers_ranges {
-                let mut total_overlap = 0.0f32;
-                for seg in result.segments.iter().filter(|seg| seg.speaker == spk) {
-                    for (rs, re, range_track) in ranges {
-                        let same_track = match (layout.as_ref(), range_track) {
-                            (Some(l), Some(t)) => l.track_of(spk) == *t,
-                            _ => true,
-                        };
-                        if !same_track {
-                            continue;
-                        }
-                        let ov = seg.end.min(*re) - seg.start.max(*rs);
-                        if ov > 0.0 {
-                            total_overlap += ov;
-                        }
-                    }
-                }
-                if total_overlap > 0.05 {
-                    cluster_overlaps.push((spk, name.clone(), total_overlap));
-                }
-            }
-        }
-        cluster_overlaps.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
-
-        // Pair clusters and names one-to-one, strongest overlap first.
-        let mut assigned_clusters = std::collections::HashSet::new();
-        let mut assigned_names = std::collections::HashSet::new();
-        for (spk, name, _) in &cluster_overlaps {
-            if !assigned_clusters.contains(spk) && !assigned_names.contains(name) {
-                cluster_to_manual_name.insert(*spk, name.clone());
-                assigned_clusters.insert(*spk);
-                assigned_names.insert(name.clone());
-            }
-        }
+    let cluster_to_manual_name =
+        match_manual_names(&result, layout.as_ref(), &user_speakers, &manual_speakers_ranges);
+    if !cluster_to_manual_name.is_empty() {
         log::info!(
             "🧑‍🤝‍🧑 Matched voice clusters to manual speaker names: {:?}",
             cluster_to_manual_name
@@ -1513,6 +1471,64 @@ async fn persist_speaker_labels(
     Ok(())
 }
 
+/// A typed name's row ranges in seconds, each with the row's capture track
+/// (None = unknown).
+type ManualRanges = std::collections::HashMap<String, Vec<(f32, f32, Option<source_tracks::SourceTrack>)>>;
+
+/// Pairs typed names with the voice clusters that spoke their rows, one to one,
+/// strongest overlap first. "You" clusters never take a name. With a layout, a
+/// range from a known track only counts toward clusters on that track (a name
+/// heard on the microphone cannot name a system voice); a NULL-source range
+/// counts toward any cluster.
+fn match_manual_names(
+    result: &DiarizationResult,
+    layout: Option<&source_tracks::TrackLayout>,
+    user_speakers: &std::collections::BTreeSet<usize>,
+    manual_ranges: &ManualRanges,
+) -> std::collections::HashMap<usize, String> {
+    let mut cluster_to_manual_name = std::collections::HashMap::new();
+    if manual_ranges.is_empty() {
+        return cluster_to_manual_name;
+    }
+    let mut cluster_overlaps: Vec<(usize, String, f32)> = Vec::new();
+    for spk in 0..result.num_speakers {
+        if user_speakers.contains(&spk) {
+            continue;
+        }
+        for (name, ranges) in manual_ranges {
+            let mut total_overlap = 0.0f32;
+            for seg in result.segments.iter().filter(|seg| seg.speaker == spk) {
+                for (rs, re, range_track) in ranges {
+                    let same_track = match (layout, range_track) {
+                        (Some(l), Some(t)) => l.track_of(spk) == *t,
+                        _ => true,
+                    };
+                    if !same_track {
+                        continue;
+                    }
+                    let ov = seg.end.min(*re) - seg.start.max(*rs);
+                    if ov > 0.0 {
+                        total_overlap += ov;
+                    }
+                }
+            }
+            if total_overlap > 0.05 {
+                cluster_overlaps.push((spk, name.clone(), total_overlap));
+            }
+        }
+    }
+    cluster_overlaps.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut assigned_names = std::collections::HashSet::new();
+    for (spk, name, _) in cluster_overlaps {
+        if !cluster_to_manual_name.contains_key(&spk) && !assigned_names.contains(&name) {
+            assigned_names.insert(name.clone());
+            cluster_to_manual_name.insert(spk, name);
+        }
+    }
+    cluster_to_manual_name
+}
+
 /// Slide the analysis window over samples, decode segmentation and
 /// collect one [LocalTurn] per local speaker per window.
 fn collect_turns(models: &mut DiarizationModels, samples: &[f32]) -> Result<Vec<LocalTurn>> {
@@ -1641,7 +1657,8 @@ fn is_named_label(label: &str) -> bool {
 
 /// New label per row, in input order. Labels only: callers keep text and timing.
 /// Named rows keep their label; rows without usable timing get `None` (cleared);
-/// rows no voice overlaps keep whatever label they had.
+/// rows no voice overlaps keep "You"/"Guest" but lose a generated "Speaker N"
+/// (see `survives_without_overlap`).
 fn label_rows(
     rows: &[LabelRow],
     result: &DiarizationResult,
@@ -1661,10 +1678,23 @@ fn label_rows(
             // A NULL source_type is unknown, never inferred from the label.
             let track = row.source_type.as_deref().and_then(source_tracks::SourceTrack::from_db);
             let speakers = source_tracks::overlap_speakers(s, e, &result.segments, track, layout);
-            let label = naming.row_label(&speakers).or_else(|| existing.map(str::to_string));
+            let label = naming
+                .row_label(&speakers)
+                .or_else(|| existing.filter(|l| survives_without_overlap(l)).map(str::to_string));
             (row.id.clone(), label)
         })
         .collect()
+}
+
+/// Whether a generated label may stay on a row no cluster overlaps. "You" and
+/// "Guest" are capture-track labels and stay. A "Speaker N" (live or from an
+/// earlier run) is numbered in another speaker space and would collide with
+/// this run's numbering, so it is cleared; so is anything else generated.
+fn survives_without_overlap(label: &str) -> bool {
+    label.split(" + ").all(|part| {
+        let part = part.trim();
+        part.eq_ignore_ascii_case("you") || part.eq_ignore_ascii_case("guest")
+    })
 }
 
 #[cfg(test)]
@@ -1792,6 +1822,59 @@ mod tests {
         let rows = vec![row("a", 5.0, 6.0, "Guest", Some("system")), untimed];
         let out = label_rows(&rows, &result, None, &naming);
         assert_eq!(out, vec![("a".to_string(), Some("Guest".to_string())), ("b".to_string(), None)]);
+    }
+
+    #[test]
+    fn no_overlap_clears_generated_speaker_numbers_but_keeps_you_and_guest() {
+        // Live "Speaker 3" would collide with this run's own numbering.
+        let result = result_of(vec![seg(0.0, 1.0, 0)], 1);
+        let naming = source_tracks::SpeakerNaming::new(&result.segments, Default::default(), Default::default(), Default::default());
+        let rows = vec![
+            row("a", 5.0, 6.0, "Speaker 3", Some("mic")),
+            row("b", 5.0, 6.0, "You", Some("mic")),
+            row("c", 5.0, 6.0, "Guest", Some("system")),
+            row("d", 5.0, 6.0, "You + Speaker 2", None),
+            row("e", 5.0, 6.0, "Alice", Some("system")),
+            row("f", 5.0, 6.0, "You + Guest", None),
+        ];
+        let out = label_rows(&rows, &result, None, &naming);
+        assert_eq!(
+            labels_of(out),
+            vec![None, Some("You".into()), Some("Guest".into()), None, Some("Alice".into()), Some("You + Guest".into())]
+        );
+    }
+
+    #[test]
+    fn manual_name_heard_on_mic_never_names_a_system_cluster() {
+        let result = result_of(vec![seg(0.0, 4.0, 0), seg(0.0, 4.0, 1)], 2);
+        let layout = source_tracks::TrackLayout { mic_speakers: 1, total_speakers: 2 };
+        let user = std::collections::BTreeSet::new();
+        let mic_range = std::collections::HashMap::from([
+            ("Bob".to_string(), vec![(0.0f32, 4.0f32, Some(source_tracks::SourceTrack::Mic))]),
+        ]);
+        // Only the mic cluster competes; the equally long system voice cannot take Bob.
+        let names = match_manual_names(&result, Some(&layout), &user, &mic_range);
+        assert_eq!(names, std::collections::HashMap::from([(0, "Bob".to_string())]));
+
+        // With the mic cluster being the user, Bob has no mic cluster left.
+        let names = match_manual_names(&result, Some(&layout), &[0usize].into_iter().collect(), &mic_range);
+        assert!(names.is_empty());
+    }
+
+    #[test]
+    fn manual_name_with_unknown_source_may_name_any_cluster() {
+        let result = result_of(vec![seg(0.0, 1.0, 0), seg(1.0, 4.0, 1)], 2);
+        let layout = source_tracks::TrackLayout { mic_speakers: 1, total_speakers: 2 };
+        let unknown = std::collections::HashMap::from([
+            ("Carol".to_string(), vec![(0.0f32, 4.0f32, None)]),
+        ]);
+        let names = match_manual_names(&result, Some(&layout), &Default::default(), &unknown);
+        assert_eq!(names, std::collections::HashMap::from([(1, "Carol".to_string())]));
+        // Without a layout every range counts toward every cluster too.
+        let mic_only = std::collections::HashMap::from([
+            ("Carol".to_string(), vec![(0.0f32, 4.0f32, Some(source_tracks::SourceTrack::Mic))]),
+        ]);
+        assert_eq!(match_manual_names(&result, None, &Default::default(), &mic_only), names);
     }
 
     /// Headless evaluation of the diarization pipeline against a real
