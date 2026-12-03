@@ -45,9 +45,146 @@ pub fn source_from_label(label: Option<&str>) -> Option<SourceTrack> {
     Some(SourceTrack::System)
 }
 
+use super::DiarizationSegment;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Speaker-index ownership after the mic and system files are diarized
+/// separately and their clusters concatenated: `0..mic_speakers` are mic
+/// clusters, `mic_speakers..total_speakers` are system clusters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackLayout {
+    pub mic_speakers: usize,
+    pub total_speakers: usize,
+}
+
+impl TrackLayout {
+    pub fn track_of(&self, speaker: usize) -> SourceTrack {
+        if speaker < self.mic_speakers {
+            SourceTrack::Mic
+        } else {
+            SourceTrack::System
+        }
+    }
+}
+
+/// Speakers (ascending) heard in the row `[start, end]` seconds. When the row's
+/// track and a layout are both known, only that track's clusters compete, so a
+/// long system voice cannot out-weigh the microphone user (and vice versa).
+/// The primary speaker has the most overlap; another joins only if it has a
+/// meaningful share and is actually simultaneous with the primary.
+pub fn overlap_speakers(
+    start: f32,
+    end: f32,
+    segments: &[DiarizationSegment],
+    track: Option<SourceTrack>,
+    layout: Option<&TrackLayout>,
+) -> Vec<usize> {
+    let relevant: Vec<&DiarizationSegment> = segments
+        .iter()
+        .filter(|seg| match (track, layout) {
+            (Some(t), Some(l)) => l.track_of(seg.speaker) == t,
+            _ => true,
+        })
+        .filter(|seg| seg.end.min(end) - seg.start.max(start) > 0.0)
+        .collect();
+
+    // BTreeMap keeps tie-breaking deterministic across runs.
+    let mut overlap_by_speaker: BTreeMap<usize, f32> = BTreeMap::new();
+    for seg in &relevant {
+        *overlap_by_speaker.entry(seg.speaker).or_insert(0.0) +=
+            seg.end.min(end) - seg.start.max(start);
+    }
+
+    let Some((&primary, _)) = overlap_by_speaker
+        .iter()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+    else {
+        return Vec::new();
+    };
+
+    let cutoff = (overlap_by_speaker[&primary] * 0.20).max(0.08);
+    let mut speakers = vec![primary];
+    for (&other, &other_ov) in &overlap_by_speaker {
+        if other != primary && other_ov >= cutoff {
+            let has_simultaneous = relevant.iter().any(|a| {
+                a.speaker == primary
+                    && relevant.iter().any(|b| {
+                        b.speaker == other
+                            && a.end.min(b.end).min(end) - a.start.max(b.start).max(start) >= 0.08
+                    })
+            });
+            if has_simultaneous {
+                speakers.push(other);
+            }
+        }
+    }
+    speakers.sort_unstable();
+    speakers
+}
+
+/// Display names for diarization clusters. Precedence: user -> "You", manual
+/// name, voice-profile name, then `Speaker N`.
+#[derive(Debug, Clone)]
+pub struct SpeakerNaming {
+    user: BTreeSet<usize>,
+    manual: HashMap<usize, String>,
+    profiles: HashMap<usize, String>,
+    generic: HashMap<usize, usize>,
+}
+
+impl SpeakerNaming {
+    pub fn new(
+        segments: &[DiarizationSegment],
+        user: BTreeSet<usize>,
+        manual: HashMap<usize, String>,
+        profiles: HashMap<usize, String>,
+    ) -> Self {
+        // Only speakers that appear in the output are numbered, so sparse
+        // cluster indices still read "Speaker 1, Speaker 2, ...".
+        let present: BTreeSet<usize> = segments
+            .iter()
+            .map(|s| s.speaker)
+            .filter(|s| !user.contains(s))
+            .collect();
+        let generic = present.into_iter().enumerate().map(|(i, s)| (s, i + 1)).collect();
+        Self { user, manual, profiles, generic }
+    }
+
+    pub fn label(&self, speaker: usize) -> String {
+        if self.user.contains(&speaker) {
+            return "You".to_string();
+        }
+        if let Some(name) = self.manual.get(&speaker) {
+            return name.clone();
+        }
+        if let Some(name) = self.profiles.get(&speaker) {
+            return name.clone();
+        }
+        match self.generic.get(&speaker) {
+            Some(n) => format!("Speaker {n}"),
+            None => format!("Speaker {}", speaker + 1),
+        }
+    }
+
+    pub fn row_label(&self, speakers: &[usize]) -> Option<String> {
+        if speakers.is_empty() {
+            return None;
+        }
+        let mut labels: Vec<String> = speakers.iter().map(|&s| self.label(s)).collect();
+        // Stable sort on the boolean moves "You" first without reordering others.
+        labels.sort_by_key(|l| l != "You");
+        let mut seen = BTreeSet::new();
+        labels.retain(|l| seen.insert(l.clone()));
+        labels.truncate(3);
+        Some(labels.join(" + "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeSet, HashMap};
+    use crate::diarization::DiarizationSegment;
     use crate::api::TranscriptSegment;
     use crate::database::repositories::transcript::TranscriptsRepository;
     use sqlx::sqlite::SqlitePoolOptions;
@@ -71,6 +208,49 @@ mod tests {
         }
         assert_eq!(SourceTrack::from_db("Mic"), None);
         assert_eq!(SourceTrack::from_db(""), None);
+    }
+
+    fn seg(start: f32, end: f32, speaker: usize) -> DiarizationSegment {
+        DiarizationSegment { start, end, speaker, overlapped: false }
+    }
+
+    #[test]
+    fn mic_row_ignores_longer_system_overlap() {
+        let layout = TrackLayout { mic_speakers: 2, total_speakers: 3 };
+        let segs = [seg(0.0, 1.0, 1), seg(0.0, 5.0, 2)];
+        assert_eq!(overlap_speakers(0.0, 5.0, &segs, Some(SourceTrack::Mic), Some(&layout)), vec![1]);
+        assert_eq!(overlap_speakers(0.0, 5.0, &segs, Some(SourceTrack::System), Some(&layout)), vec![2]);
+    }
+
+    #[test]
+    fn unknown_source_uses_all_tracks() {
+        let layout = TrackLayout { mic_speakers: 1, total_speakers: 2 };
+        let segs = [seg(0.0, 4.0, 0), seg(1.0, 4.0, 1)];
+        assert_eq!(overlap_speakers(0.0, 4.0, &segs, None, Some(&layout)), vec![0, 1]);
+    }
+
+    #[test]
+    fn same_track_simultaneous_voices_both_label() {
+        let layout = TrackLayout { mic_speakers: 2, total_speakers: 2 };
+        let segs = [seg(0.0, 4.0, 0), seg(1.0, 3.0, 1)];
+        assert_eq!(overlap_speakers(0.0, 4.0, &segs, Some(SourceTrack::Mic), Some(&layout)), vec![0, 1]);
+    }
+
+    #[test]
+    fn naming_numbers_sparse_non_user_speakers_contiguously() {
+        let segs = [seg(0.0, 1.0, 0), seg(1.0, 2.0, 3), seg(2.0, 3.0, 5)];
+        let n = SpeakerNaming::new(&segs, BTreeSet::from([3]), HashMap::new(), HashMap::new());
+        assert_eq!(n.label(0), "Speaker 1");
+        assert_eq!(n.label(3), "You");
+        assert_eq!(n.label(5), "Speaker 2");
+    }
+
+    #[test]
+    fn row_label_puts_you_first_and_collapses_two_user_clusters() {
+        let segs = [seg(0.0, 1.0, 0), seg(0.0, 1.0, 1), seg(0.0, 1.0, 2)];
+        let n = SpeakerNaming::new(&segs, BTreeSet::from([1, 2]), HashMap::new(), HashMap::from([(0, "Alice".into())]));
+        assert_eq!(n.row_label(&[0, 1, 2]).as_deref(), Some("You + Alice"));
+        assert_eq!(n.row_label(&[]), None);
     }
 
     async fn memory_pool() -> sqlx::SqlitePool {
