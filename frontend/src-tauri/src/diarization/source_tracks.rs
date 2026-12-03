@@ -245,6 +245,112 @@ impl SpeakerNaming {
     }
 }
 
+/// Cosine similarity that tolerates unnormalised vectors (centroids are means of
+/// unit vectors, so their norm is below one).
+pub(crate) fn unit_cosine(a: &[f32], b: &[f32]) -> f32 {
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let (na, nb) = (norm(a), norm(b));
+    if na < 1e-8 || nb < 1e-8 {
+        return 0.0;
+    }
+    super::voiceprint::cosine(a, b) / (na * nb)
+}
+
+/// Element-wise sum of vectors; callers only use it for direction or divide.
+pub(crate) fn sum_vectors<'a>(vectors: impl IntoIterator<Item = &'a Vec<f32>>) -> Option<Vec<f32>> {
+    let mut iter = vectors.into_iter();
+    let mut total = iter.next()?.clone();
+    for vector in iter {
+        for (target, value) in total.iter_mut().zip(vector) {
+            *target += *value;
+        }
+    }
+    Some(total)
+}
+
+/// Similarity above which two mic clusters are treated as one voice that the
+/// engine split (Nemotron channels). Starts at the voiceprint threshold; to be
+/// tuned from the logged cosines.
+pub const SAME_VOICE_THRESHOLD: f32 = 0.45;
+
+/// Mic clusters judged to be the local user, and whether they are trustworthy
+/// enough to enroll as the user's voiceprint.
+#[derive(Debug, PartialEq)]
+pub struct UserChoice {
+    pub speakers: BTreeSet<usize>,
+    pub enroll: bool,
+}
+
+/// Decides which mic clusters are "You". Enrollment is allowed only when the
+/// choice rests on evidence (a lone mic voice or a voiceprint match), never on
+/// the busiest-voice guess, so a wrong guess cannot poison the voiceprint.
+pub fn choose_user_speakers(
+    mic_speakers: &[usize],
+    speech_secs: &HashMap<usize, f32>,
+    centroids: &HashMap<usize, Vec<f32>>,
+    voiceprint: Option<&[f32]>,
+) -> UserChoice {
+    use super::voiceprint::MATCH_THRESHOLD;
+    if mic_speakers.is_empty() {
+        return UserChoice { speakers: BTreeSet::new(), enroll: false };
+    }
+    if mic_speakers.len() == 1 {
+        return UserChoice { speakers: BTreeSet::from([mic_speakers[0]]), enroll: true };
+    }
+
+    let mut chosen: BTreeSet<usize> = BTreeSet::new();
+    if let Some(print) = voiceprint {
+        for speaker in mic_speakers {
+            if let Some(centroid) = centroids.get(speaker) {
+                if unit_cosine(print, centroid) >= MATCH_THRESHOLD {
+                    chosen.insert(*speaker);
+                }
+            }
+        }
+    }
+    let enroll = !chosen.is_empty();
+    if chosen.is_empty() {
+        let secs = |s: &usize| speech_secs.get(s).copied().unwrap_or(0.0);
+        let busiest = mic_speakers.iter().copied().min_by(|a, b| {
+            secs(b).partial_cmp(&secs(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(b))
+        });
+        chosen.extend(busiest);
+    }
+
+    // Fold in channels that carry the same voice as the ones already chosen.
+    if let Some(mean) = sum_vectors(chosen.iter().filter_map(|s| centroids.get(s))) {
+        for speaker in mic_speakers {
+            if chosen.contains(speaker) {
+                continue;
+            }
+            if let Some(centroid) = centroids.get(speaker) {
+                if unit_cosine(&mean, centroid) >= SAME_VOICE_THRESHOLD {
+                    chosen.insert(*speaker);
+                }
+            }
+        }
+    }
+    UserChoice { speakers: chosen, enroll }
+}
+
+/// Longest span embedded in one piece, and the shortest worth embedding.
+const MAX_EMBED_SECS: f32 = 15.0;
+const MIN_EMBED_SECS: f32 = 2.0;
+
+/// Cuts a segment (seconds) into consecutive windows of at most 15 s for
+/// speaker embedding; a remainder under 2 s is dropped. Nemotron emits long
+/// monologue runs that would otherwise yield no embedding at all.
+pub(crate) fn embedding_windows(start: f32, end: f32) -> Vec<(f32, f32)> {
+    let mut windows = Vec::new();
+    let mut cursor = start;
+    while end - cursor >= MIN_EMBED_SECS {
+        let stop = (cursor + MAX_EMBED_SECS).min(end);
+        windows.push((cursor, stop));
+        cursor = stop;
+    }
+    windows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +359,54 @@ mod tests {
     use crate::api::TranscriptSegment;
     use crate::database::repositories::transcript::TranscriptsRepository;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    #[test]
+    fn single_mic_voice_is_you_and_enrolls() {
+        let c = choose_user_speakers(&[0], &HashMap::from([(0, 30.0)]), &HashMap::new(), None);
+        assert_eq!((c.speakers, c.enroll), (BTreeSet::from([0]), true));
+    }
+
+    #[test]
+    fn voiceprint_selects_every_matching_cluster() {
+        let centroids = HashMap::from([(0, vec![1.0, 0.0]), (1, vec![0.0, 1.0]), (2, vec![0.9, 0.1])]);
+        let c = choose_user_speakers(&[0, 1, 2], &HashMap::from([(0, 5.0), (1, 50.0), (2, 5.0)]), &centroids, Some(&[1.0, 0.0]));
+        assert_eq!((c.speakers, c.enroll), (BTreeSet::from([0, 2]), true));
+    }
+
+    #[test]
+    fn no_voiceprint_picks_busiest_and_merges_same_voice() {
+        // Nemotron split one person into channels 0 and 1; channel 2 is someone else.
+        let centroids = HashMap::from([(0, vec![1.0, 0.0]), (1, vec![0.95, 0.05]), (2, vec![0.0, 1.0])]);
+        let c = choose_user_speakers(&[0, 1, 2], &HashMap::from([(0, 40.0), (1, 6.0), (2, 20.0)]), &centroids, None);
+        assert_eq!((c.speakers, c.enroll), (BTreeSet::from([0, 1]), false));
+    }
+
+    #[test]
+    fn no_centroids_falls_back_to_busiest_without_enrolling() {
+        let c = choose_user_speakers(&[0, 1], &HashMap::from([(0, 3.0), (1, 9.0)]), &HashMap::new(), Some(&[1.0, 0.0]));
+        assert_eq!((c.speakers, c.enroll), (BTreeSet::from([1]), false));
+    }
+
+    #[test]
+    fn no_mic_speakers_is_empty() {
+        let c = choose_user_speakers(&[], &HashMap::new(), &HashMap::new(), None);
+        assert_eq!((c.speakers, c.enroll), (BTreeSet::new(), false));
+    }
+
+    #[test]
+    fn long_segments_are_windowed_not_skipped() {
+        assert_eq!(embedding_windows(0.0, 40.0), vec![(0.0, 15.0), (15.0, 30.0), (30.0, 40.0)]);
+        assert_eq!(embedding_windows(0.0, 31.0), vec![(0.0, 15.0), (15.0, 30.0)]);
+        assert_eq!(embedding_windows(3.0, 4.5), vec![]);
+        assert_eq!(embedding_windows(3.0, 8.0), vec![(3.0, 8.0)]);
+    }
+
+    #[test]
+    fn unmatched_voiceprint_does_not_enroll() {
+        let centroids = HashMap::from([(0, vec![0.0, 1.0]), (1, vec![-1.0, 0.0])]);
+        let c = choose_user_speakers(&[0, 1], &HashMap::from([(0, 9.0), (1, 3.0)]), &centroids, Some(&[1.0, 0.0]));
+        assert_eq!((c.speakers, c.enroll), (BTreeSet::from([0]), false));
+    }
 
     #[test]
     fn label_rule_matches_pre_feature_provenance() {

@@ -984,6 +984,97 @@ fn ensure_wav(path: &Path) -> Result<(PathBuf, bool)> {
     Ok((out, true))
 }
 
+/// Decides which mic clusters are the local user and names profile-matched
+/// voices on both tracks. Never fails: a missing model, voiceprint or embedding
+/// error is logged and degrades to the busiest-voice fallback / no names.
+fn identify_dual_track_users(
+    mic_wav: &Path,
+    system_wav: &Path,
+    result: &DiarizationResult,
+    layout: &source_tracks::TrackLayout,
+    meeting_id: &str,
+) -> (std::collections::BTreeSet<usize>, std::collections::HashMap<usize, String>) {
+    use std::collections::HashMap;
+    let mic_speakers: Vec<usize> = (0..layout.mic_speakers).collect();
+    let mic_segments: Vec<DiarizationSegment> = result.segments.iter()
+        .filter(|s| layout.track_of(s.speaker) == source_tracks::SourceTrack::Mic)
+        .cloned().collect();
+    let mut speech_secs: HashMap<usize, f32> = HashMap::new();
+    for segment in &mic_segments {
+        *speech_secs.entry(segment.speaker).or_default() += (segment.end - segment.start).max(0.0);
+    }
+
+    let embeddings = if mic_speakers.is_empty() {
+        HashMap::new()
+    } else {
+        match voice_profiles::cluster_embeddings(mic_wav, &mic_segments) {
+            Ok(embeddings) => embeddings,
+            Err(error) => {
+                log::warn!("Mic voice embeddings unavailable: {error}");
+                HashMap::new()
+            }
+        }
+    };
+    let centroids: HashMap<usize, Vec<f32>> = embeddings.iter()
+        .filter_map(|(speaker, vectors)| {
+            let mut mean = source_tracks::sum_vectors(vectors)?;
+            for value in mean.iter_mut() { *value /= vectors.len() as f32; }
+            Some((*speaker, mean))
+        })
+        .collect();
+
+    let print = voiceprint::load();
+    let print_embedding = print.as_ref().map(|p| p.embedding.as_slice());
+    let choice = source_tracks::choose_user_speakers(&mic_speakers, &speech_secs, &centroids, print_embedding);
+
+    // Tuning data for SAME_VOICE_THRESHOLD.
+    let chosen_mean = source_tracks::sum_vectors(choice.speakers.iter().filter_map(|s| centroids.get(s)));
+    for speaker in &mic_speakers {
+        let centroid = centroids.get(speaker);
+        let to_print = centroid.zip(print_embedding).map(|(c, p)| source_tracks::unit_cosine(p, c));
+        let to_chosen = centroid.zip(chosen_mean.as_deref()).map(|(c, m)| source_tracks::unit_cosine(m, c));
+        log::info!(
+            "Mic cluster {speaker}: {:.1}s speech, cosine to voiceprint {to_print:?}, cosine to chosen {to_chosen:?}, chosen={}",
+            speech_secs.get(speaker).copied().unwrap_or(0.0),
+            choice.speakers.contains(speaker),
+        );
+    }
+
+    if choice.enroll {
+        let vectors: Vec<Vec<f32>> = choice.speakers.iter()
+            .filter_map(|s| embeddings.get(s)).flatten().cloned().collect();
+        // Enroll only a consistent sample: several vectors that cluster as one voice.
+        let consistent = vectors.len() >= 3
+            && clustering::agglomerative(&vectors, None, DEFAULT_THRESHOLD)
+                .iter().collect::<std::collections::HashSet<_>>().len() == 1;
+        if consistent {
+            if let Err(error) = voiceprint::update_from_embeddings(&vectors, meeting_id) {
+                log::warn!("Voiceprint enrollment skipped: {error}");
+            }
+        } else {
+            log::info!("Voiceprint enrollment skipped: {} vectors not a consistent single voice", vectors.len());
+        }
+    }
+
+    let mut names: HashMap<usize, String> = HashMap::new();
+    let others: HashMap<usize, Vec<Vec<f32>>> = embeddings.into_iter()
+        .filter(|(speaker, _)| !choice.speakers.contains(speaker)).collect();
+    if !others.is_empty() {
+        match voice_profiles::names_for_embeddings(&others) {
+            Ok(found) => names.extend(found),
+            Err(error) => log::warn!("Named voice matching unavailable for mic voices: {error}"),
+        }
+    }
+    let system_segments: Vec<DiarizationSegment> = result.segments.iter()
+        .filter(|s| layout.track_of(s.speaker) == source_tracks::SourceTrack::System)
+        .cloned().collect();
+    match voice_profiles::match_offline_speakers(system_wav, &system_segments) {
+        Ok(found) => names.extend(found),
+        Err(error) => log::warn!("Named voice matching unavailable for system voices: {error}"),
+    }
+    (choice.speakers, names)
+}
+
 /// Diarizes the mic and system files independently and merges them into one
 /// speaker space (see `source_tracks::merge_track_results`). Takes decoded wav
 /// paths; the caller owns temp-file cleanup. The mic is clustered like any other
@@ -1081,6 +1172,7 @@ pub async fn diarize_meeting(
     log::info!("🧑‍🤝‍🧑 Diarizing meeting {} with {} using {}", meeting_id, selected_engine, source.display());
 
     let engine_for_blocking = selected_engine.clone();
+    let meeting_id_for_blocking = meeting_id.clone();
     let (result, used_source_tracks, profile_names) = tokio::task::spawn_blocking(move || -> Result<(DiarizationResult, bool, std::collections::HashMap<usize, String>)> {
         let parent = source.parent().map(Path::to_path_buf);
         let mic_source = parent.as_ref().map(|p| p.join("mic.mp4"));
@@ -1112,20 +1204,12 @@ pub async fn diarize_meeting(
                     threshold,
                 );
 
-                let profile_names = match &dual_result {
-                    // Only system-track clusters are matched against the system wav.
-                    // Temporary: Task 4 replaces this with per-track matching.
-                    Ok((result, layout)) => match voice_profiles::match_offline_speakers(&system_wav, &result.segments.iter()
-                        .filter(|segment| layout.track_of(segment.speaker) == source_tracks::SourceTrack::System)
-                        .cloned().collect::<Vec<_>>()) {
-                        Ok(names) => names,
-                        Err(error) => {
-                            log::warn!("Named voice matching unavailable for offline diarization: {error}");
-                            std::collections::HashMap::new()
-                        }
-                    },
-                    Err(_) => std::collections::HashMap::new(),
+                let (user_speakers, profile_names) = match &dual_result {
+                    Ok((result, layout)) => identify_dual_track_users(&mic_wav, &system_wav, result, layout, &meeting_id_for_blocking),
+                    Err(_) => (std::collections::BTreeSet::new(), std::collections::HashMap::new()),
                 };
+                // Task 5 consumes the user set to label rows; unused until then.
+                let _user_speakers = user_speakers;
                 if mic_temp {
                     let _ = std::fs::remove_file(&mic_wav);
                 }

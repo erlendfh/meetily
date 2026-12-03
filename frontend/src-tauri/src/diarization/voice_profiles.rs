@@ -181,36 +181,51 @@ pub fn name_live_nemotron_turn(label: &str, samples: &[f32]) -> Option<String> {
 /// Compare clean, non-overlapping system-track turns for each diarized remote
 /// channel. The caller keeps all unnamed channels and original timestamps.
 pub fn match_offline_speakers(track: &Path, segments: &[super::DiarizationSegment]) -> Result<HashMap<usize, String>> {
-    let profiles = load_for_matching()?;
-    if profiles.is_empty() { return Ok(HashMap::new()); }
+    if load_for_matching()?.is_empty() { return Ok(HashMap::new()); }
+    names_for_embeddings(&cluster_embeddings(track, segments)?)
+}
+
+/// Embeds up to `MATCH_TURNS` clean windows per speaker of one track. Segments
+/// overlapped by another speaker of the same track are skipped; long ones are
+/// cut into windows (see `source_tracks::embedding_windows`).
+pub fn cluster_embeddings(track: &Path, segments: &[super::DiarizationSegment]) -> Result<HashMap<usize, Vec<Vec<f32>>>> {
     let audio = crate::audio::decoder::decode_audio_file(track)?.to_whisper_format();
     let mut models = DiarizationModels::load(&super::diarization_model_dir())?;
     let mut vectors: HashMap<usize, Vec<Vec<f32>>> = HashMap::new();
     for segment in segments {
-        let duration = segment.end - segment.start;
-        // Cross-track overlap with the local mic does not contaminate the
-        // separate system file. Only another remote channel makes it unsafe.
-        let remote_overlap = segments.iter().any(|other| other.speaker != segment.speaker
+        // Cross-track overlap does not contaminate the separate file. Only
+        // another channel on the same track makes it unsafe.
+        let overlapped = segments.iter().any(|other| other.speaker != segment.speaker
             && other.start < segment.end && other.end > segment.start);
-        if remote_overlap || !(2.0..=15.0).contains(&duration) { continue; }
-        let entries = vectors.entry(segment.speaker).or_default();
-        if entries.len() >= MATCH_TURNS { continue; }
-        let first = (segment.start * 16_000.0) as usize;
-        let last = (segment.end * 16_000.0) as usize;
-        if first >= last || last > audio.len() { continue; }
-        if let Ok(vector) = models.embed(&audio[first..last]) {
-            if vector.len() == 128 { entries.push(vector); }
+        if overlapped { continue; }
+        for (start, end) in super::source_tracks::embedding_windows(segment.start, segment.end) {
+            let entries = vectors.entry(segment.speaker).or_default();
+            if entries.len() >= MATCH_TURNS { break; }
+            let first = (start * 16_000.0) as usize;
+            let last = (end * 16_000.0) as usize;
+            if first >= last || last > audio.len() { continue; }
+            if let Ok(vector) = models.embed(&audio[first..last]) {
+                if vector.len() == 128 { entries.push(vector); }
+            }
         }
     }
+    Ok(vectors)
+}
+
+/// Names each speaker whose mean embedding matches a stored profile; speakers
+/// with fewer than two vectors are too uncertain to name.
+pub fn names_for_embeddings(embeddings: &HashMap<usize, Vec<Vec<f32>>>) -> Result<HashMap<usize, String>> {
+    let profiles = load_for_matching()?;
     let mut names = HashMap::new();
-    for (speaker, samples) in vectors {
+    if profiles.is_empty() { return Ok(names); }
+    for (speaker, samples) in embeddings {
         if samples.len() < 2 { continue; }
         let mut mean = vec![0.0f32; 128];
-        for vector in &samples {
+        for vector in samples {
             for (target, value) in mean.iter_mut().zip(vector) { *target += *value; }
         }
         if let Some(profile) = best_match(&mean, &profiles) {
-            names.insert(speaker, profile.name.clone());
+            names.insert(*speaker, profile.name.clone());
         }
     }
     Ok(names)
