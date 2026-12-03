@@ -1173,7 +1173,14 @@ pub async fn diarize_meeting(
 
     let engine_for_blocking = selected_engine.clone();
     let meeting_id_for_blocking = meeting_id.clone();
-    let (result, used_source_tracks, profile_names) = tokio::task::spawn_blocking(move || -> Result<(DiarizationResult, bool, std::collections::HashMap<usize, String>)> {
+    // layout is Some only for separately diarized mic/system files; the mixed
+    // fallback has no track provenance, so its rows are labeled unfiltered.
+    let (result, layout, mut user_speakers, profile_names) = tokio::task::spawn_blocking(move || -> Result<(
+        DiarizationResult,
+        Option<source_tracks::TrackLayout>,
+        std::collections::BTreeSet<usize>,
+        std::collections::HashMap<usize, String>,
+    )> {
         let parent = source.parent().map(Path::to_path_buf);
         let mic_source = parent.as_ref().map(|p| p.join("mic.mp4"));
         let system_source = parent.as_ref().map(|p| p.join("system.mp4"));
@@ -1208,15 +1215,13 @@ pub async fn diarize_meeting(
                     Ok((result, layout)) => identify_dual_track_users(&mic_wav, &system_wav, result, layout, &meeting_id_for_blocking),
                     Err(_) => (std::collections::BTreeSet::new(), std::collections::HashMap::new()),
                 };
-                // Task 5 consumes the user set to label rows; unused until then.
-                let _user_speakers = user_speakers;
                 if mic_temp {
                     let _ = std::fs::remove_file(&mic_wav);
                 }
                 if system_temp {
                     let _ = std::fs::remove_file(&system_wav);
                 }
-                return dual_result.map(|(result, _layout)| (result, true, profile_names));
+                return dual_result.map(|(result, layout)| (result, Some(layout), user_speakers, profile_names));
             }
         }
 
@@ -1225,14 +1230,17 @@ pub async fn diarize_meeting(
         if is_temp {
             let _ = std::fs::remove_file(&wav);
         }
-        out.map(|result| (result, false, std::collections::HashMap::new()))
+        out.map(|result| {
+            let user_speakers = result.user_speaker.into_iter().collect();
+            (result, None, user_speakers, std::collections::HashMap::new())
+        })
     })
     .await
     .map_err(|e| format!("Diarization task failed: {}", e))?
     .map_err(|e| e.to_string())?;
 
     // Load transcript segments with their recording-relative timings, plus any
-    // label they already carry from live diarization.
+    // label they already carry and the capture source they came from.
     let rows: Vec<(
         String,
         Option<f64>,
@@ -1240,33 +1248,28 @@ pub async fn diarize_meeting(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     )> = sqlx::query_as(
-        "SELECT id, audio_start_time, audio_end_time, speaker, transcript, timestamp FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC, id ASC",
+        "SELECT id, audio_start_time, audio_end_time, speaker, transcript, timestamp, source_type FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC, id ASC",
     )
     .bind(&meeting_id)
     .fetch_all(pool)
     .await
     .map_err(|e| format!("Failed to read transcripts: {}", e))?;
 
-    // Work out which of the freshly-clustered speakers is the local user.
-    let user_ranges: Vec<(f32, f32)> = rows
-        .iter()
-        .filter(|(_, _, _, spk, _, _)| {
-            spk.as_deref()
-                .map(|s| s.eq_ignore_ascii_case("you"))
-                .unwrap_or(false)
-        })
-        .filter_map(|(_, s, e, _, _, _)| match (s, e) {
-            (Some(s), Some(e)) if e > s => Some((*s as f32, *e as f32)),
-            _ => None,
-        })
-        .collect();
-
-    let user_speaker: Option<usize> = if result.user_speaker.is_some() {
-        result.user_speaker
-    } else if user_ranges.is_empty() {
-        None
-    } else {
+    // Mixed-file fallback only: with no per-track clusters, infer the user from
+    // where saved "You" lines fall. On the dual path the voiceprint decides.
+    if layout.is_none() && user_speakers.is_empty() {
+        let user_ranges: Vec<(f32, f32)> = rows
+            .iter()
+            .filter(|(_, _, _, spk, _, _, _)| {
+                spk.as_deref().map(|s| s.eq_ignore_ascii_case("you")).unwrap_or(false)
+            })
+            .filter_map(|(_, s, e, _, _, _, _)| match (s, e) {
+                (Some(s), Some(e)) if e > s => Some((*s as f32, *e as f32)),
+                _ => None,
+            })
+            .collect();
         let mut overlap_per_speaker: std::collections::HashMap<usize, f32> =
             std::collections::HashMap::new();
         for seg in &result.segments {
@@ -1277,14 +1280,19 @@ pub async fn diarize_meeting(
                 }
             }
         }
-        overlap_per_speaker
+        if let Some((spk, _)) = overlap_per_speaker
             .into_iter()
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(spk, _)| spk)
-    };
+        {
+            user_speakers.insert(spk);
+        }
+    }
 
-    if let Some(u) = user_speaker {
-        log::info!("🧑‍🤝‍🧑 Speaker {} identified as the local user", u + 1);
+    if !user_speakers.is_empty() {
+        log::info!(
+            "🧑‍🤝‍🧑 Speaker(s) {:?} identified as the local user",
+            user_speakers.iter().map(|u| u + 1).collect::<Vec<_>>()
+        );
     }
 
     // Names the user gave speakers (on transcript lines, or linked contacts)
@@ -1298,16 +1306,21 @@ pub async fn diarize_meeting(
     .await
     .unwrap_or_default();
 
-    let mut manual_speakers_ranges: std::collections::HashMap<String, Vec<(f32, f32)>> =
-        std::collections::HashMap::new();
-    for (_, s_opt, e_opt, spk_opt, _, _) in &rows {
+    // Each range remembers its row's capture track (None = unknown) so a name
+    // heard on the microphone is only matched to a microphone cluster.
+    let mut manual_speakers_ranges: std::collections::HashMap<
+        String,
+        Vec<(f32, f32, Option<source_tracks::SourceTrack>)>,
+    > = std::collections::HashMap::new();
+    for (_, s_opt, e_opt, spk_opt, _, _, source_type) in &rows {
         if let (Some(s), Some(e), Some(spk)) = (s_opt, e_opt, spk_opt) {
             if *e > *s {
+                let track = source_type.as_deref().and_then(source_tracks::SourceTrack::from_db);
                 for name in extract_manual_speaker_names(spk) {
                     manual_speakers_ranges
                         .entry(name)
                         .or_default()
-                        .push((*s as f32, *e as f32));
+                        .push((*s as f32, *e as f32, track));
                 }
             }
         }
@@ -1324,13 +1337,20 @@ pub async fn diarize_meeting(
     if !manual_speakers_ranges.is_empty() {
         let mut cluster_overlaps: Vec<(usize, String, f32)> = Vec::new();
         for spk in 0..result.num_speakers {
-            if Some(spk) == user_speaker {
+            if user_speakers.contains(&spk) {
                 continue;
             }
             for (name, ranges) in &manual_speakers_ranges {
                 let mut total_overlap = 0.0f32;
                 for seg in result.segments.iter().filter(|seg| seg.speaker == spk) {
-                    for (rs, re) in ranges {
+                    for (rs, re, range_track) in ranges {
+                        let same_track = match (layout.as_ref(), range_track) {
+                            (Some(l), Some(t)) => l.track_of(spk) == *t,
+                            _ => true,
+                        };
+                        if !same_track {
+                            continue;
+                        }
                         let ov = seg.end.min(*re) - seg.start.max(*rs);
                         if ov > 0.0 {
                             total_overlap += ov;
@@ -1360,126 +1380,29 @@ pub async fn diarize_meeting(
         );
     }
 
-    let speaker_label = |spk: usize| -> String {
-        if Some(spk) == user_speaker {
-            return "You".to_string();
-        }
-        // A name the user gave in this meeting wins over a voice-profile guess.
-        if let Some(manual_name) = cluster_to_manual_name.get(&spk) {
-            return manual_name.clone();
-        }
-        if let Some(name) = profile_names.get(&spk) {
-            return name.clone();
-        }
-        let display = match user_speaker {
-            Some(user) if spk > user => spk,
-            _ => spk + 1,
-        };
-        format!("Speaker {}", display)
-    };
+    let naming = source_tracks::SpeakerNaming::new(
+        &result.segments,
+        user_speakers,
+        cluster_to_manual_name.clone(),
+        profile_names,
+    );
 
     let mut assignments: Vec<(String, String)> = Vec::new();
     let mut updates: Vec<(String, Option<String>)> = Vec::new();
     let mut preserved = 0u32;
 
-    for (id, start, end, existing, _, _) in rows {
-        if let Some(ref live) = existing {
-            let live_trim = live.trim();
-            if !live_trim.is_empty() {
-                let is_generated = live_trim.split(" + ").all(|part| {
-                    part.eq_ignore_ascii_case("guest")
-                        || part.eq_ignore_ascii_case("you")
-                        || part.to_ascii_lowercase().starts_with("speaker ")
-                });
-                let is_named = !is_generated;
-                if is_named {
-                    preserved += 1;
-                    assignments.push((id, live_trim.to_string()));
-                    continue;
-                }
-            }
+    let label_inputs: Vec<LabelRow> = rows
+        .into_iter()
+        .map(|(id, start, end, existing, _, _, source_type)| LabelRow { id, start, end, existing, source_type })
+        .collect();
+    for (row, (id, label)) in label_inputs.iter().zip(label_rows(&label_inputs, &result, layout.as_ref(), &naming)) {
+        if row.existing.as_deref().is_some_and(is_named_label) {
+            preserved += 1;
         }
-
-        let (s, e) = match (start, end) {
-            (Some(s), Some(e)) if e > s => (s as f32, e as f32),
-            _ => {
-                updates.push((id, None));
-                continue;
-            }
-        };
-
-        // Generated labels are not durable capture-source provenance. Preserve
-        // source hints without excluding genuine simultaneous speakers.
-        let relevant_segments: Vec<&DiarizationSegment> = result
-            .segments
-            .iter()
-            .filter(|seg| {
-                let ov = seg.end.min(e) - seg.start.max(s);
-                ov > 0.0
-            })
-            .collect();
-
-        // Diarization updates labels only. Text length cannot establish word
-        // alignment, and reruns must preserve every transcript byte and timing.
-        {
-            let mut overlap_by_speaker: std::collections::HashMap<usize, f32> =
-                std::collections::HashMap::new();
-            for seg in &relevant_segments {
-                let ov = seg.end.min(e) - seg.start.max(s);
-                if ov > 0.0 {
-                    *overlap_by_speaker.entry(seg.speaker).or_insert(0.0) += ov;
-                }
-            }
-
-            if let Some((&primary, _)) = overlap_by_speaker
-                .iter()
-                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-            {
-                let cutoff = (overlap_by_speaker[&primary] * 0.20).max(0.08);
-                let mut speakers = vec![primary];
-                for (&other, &other_ov) in &overlap_by_speaker {
-                    if other != primary && other_ov >= cutoff {
-                        let has_simultaneous = relevant_segments.iter().any(|a| {
-                            a.speaker == primary
-                                && relevant_segments.iter().any(|b| {
-                                    b.speaker == other
-                                        && a.end.min(b.end).min(e) - a.start.max(b.start).max(s)
-                                            >= 0.08
-                                })
-                        });
-                        if has_simultaneous {
-                            speakers.push(other);
-                        }
-                    }
-                }
-
-                speakers.sort_unstable();
-                let mut labels: Vec<_> = speakers.into_iter().map(&speaker_label).collect();
-                apply_source_track_hint(existing.as_deref(), used_source_tracks, num_speakers != Some(1), &mut labels);
-                labels.dedup();
-                labels.truncate(3);
-                let final_label = labels.join(" + ");
-                updates.push((id.clone(), Some(final_label.clone())));
-                assignments.push((id, final_label));
-            } else {
-                // No voice overlaps this line: keep the source hint, or else the
-                // label it already had, rather than clearing it.
-                let mut labels = Vec::new();
-                apply_source_track_hint(existing.as_deref(), used_source_tracks, num_speakers != Some(1), &mut labels);
-                let fallback = (!labels.is_empty()).then(|| labels.join(" + ")).or_else(|| {
-                    existing
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|label| !label.is_empty())
-                        .map(str::to_string)
-                });
-                if let Some(label) = &fallback {
-                    preserved += 1;
-                    assignments.push((id.clone(), label.clone()));
-                }
-                updates.push((id, fallback));
-            }
+        if let Some(label) = &label {
+            assignments.push((id.clone(), label.clone()));
         }
+        updates.push((id, label));
     }
 
     persist_speaker_labels(pool, &meeting_id, updates).await.map_err(|e| format!("Failed to save speaker labels: {e}"))?;
@@ -1557,7 +1480,7 @@ pub async fn diarize_meeting(
     }
     if preserved > 0 {
         log::info!(
-            "🧑‍🤝‍🧑 Kept {} existing speaker label(s): named by the user, or no voice overlap",
+            "🧑‍🤝‍🧑 Kept {} speaker label(s) named by the user",
             preserved
         );
     }
@@ -1694,34 +1617,54 @@ fn collect_turns(models: &mut DiarizationModels, samples: &[f32]) -> Result<Vec<
     Ok(turns)
 }
 
-fn apply_source_track_hint(
-    existing: Option<&str>,
-    used_source_tracks: bool,
-    allow_remote_hint: bool,
-    labels: &mut Vec<String>,
-) {
-    if !used_source_tracks {
-        return;
-    }
-    match existing {
-        Some(speaker) if speaker.eq_ignore_ascii_case("you") => {
-            labels.retain(|label| !label.eq_ignore_ascii_case("you"));
-            labels.insert(0, "You".to_string());
-        }
-        Some(speaker) if allow_remote_hint && speaker.eq_ignore_ascii_case("guest") => {
-            let has_remote = labels.iter().any(|label| {
-                !label.eq_ignore_ascii_case("you") && !label.eq_ignore_ascii_case("guest")
-            });
-            if !has_remote && !labels.iter().any(|label| label.eq_ignore_ascii_case("guest")) {
-                labels.push("Guest".to_string());
+/// A transcript row as seen by the labeler. `start`/`end` are seconds from the
+/// recording start. `source_type` is the capture provenance ('mic'/'system');
+/// None means unknown and the row is labeled without a track filter.
+struct LabelRow {
+    id: String,
+    start: Option<f64>,
+    end: Option<f64>,
+    existing: Option<String>,
+    source_type: Option<String>,
+}
+
+/// True for labels a person typed, as opposed to generated "You"/"Guest"/"Speaker N".
+fn is_named_label(label: &str) -> bool {
+    let label = label.trim();
+    !label.is_empty()
+        && !label.split(" + ").all(|part| {
+            part.eq_ignore_ascii_case("guest")
+                || part.eq_ignore_ascii_case("you")
+                || part.to_ascii_lowercase().starts_with("speaker ")
+        })
+}
+
+/// New label per row, in input order. Labels only: callers keep text and timing.
+/// Named rows keep their label; rows without usable timing get `None` (cleared);
+/// rows no voice overlaps keep whatever label they had.
+fn label_rows(
+    rows: &[LabelRow],
+    result: &DiarizationResult,
+    layout: Option<&source_tracks::TrackLayout>,
+    naming: &source_tracks::SpeakerNaming,
+) -> Vec<(String, Option<String>)> {
+    rows.iter()
+        .map(|row| {
+            let existing = row.existing.as_deref().map(str::trim).filter(|l| !l.is_empty());
+            if existing.is_some_and(is_named_label) {
+                return (row.id.clone(), existing.map(str::to_string));
             }
-        }
-        _ => {}
-    }
-    if let Some(position) = labels.iter().position(|label| label.eq_ignore_ascii_case("you")) {
-        let user = labels.remove(position);
-        labels.insert(0, user);
-    }
+            let (s, e) = match (row.start, row.end) {
+                (Some(s), Some(e)) if e > s => (s as f32, e as f32),
+                _ => return (row.id.clone(), None),
+            };
+            // A NULL source_type is unknown, never inferred from the label.
+            let track = row.source_type.as_deref().and_then(source_tracks::SourceTrack::from_db);
+            let speakers = source_tracks::overlap_speakers(s, e, &result.segments, track, layout);
+            let label = naming.row_label(&speakers).or_else(|| existing.map(str::to_string));
+            (row.id.clone(), label)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1746,44 +1689,109 @@ mod tests {
         assert_eq!(labels,vec!["You + Speaker 2","Guest","Named"]);
     }
 
-    #[test]
-    fn dual_track_user_hint_survives_missing_mic_segmentation() {
-        let mut labels = vec!["Speaker 1".to_string()];
-        apply_source_track_hint(Some("You"), true, true, &mut labels);
+    fn seg(start: f32, end: f32, speaker: usize) -> DiarizationSegment {
+        DiarizationSegment { start, end, speaker, overlapped: false }
+    }
 
-        assert_eq!(labels, vec!["You", "Speaker 1"]);
+    fn row(id: &str, start: f64, end: f64, existing: &str, source: Option<&str>) -> LabelRow {
+        LabelRow {
+            id: id.into(),
+            start: Some(start),
+            end: Some(end),
+            existing: Some(existing.into()),
+            source_type: source.map(str::to_string),
+        }
+    }
+
+    fn result_of(segments: Vec<DiarizationSegment>, speakers: usize) -> DiarizationResult {
+        DiarizationResult { segments, num_speakers: speakers, duration: 10.0, user_speaker: None }
+    }
+
+    fn labels_of(out: Vec<(String, Option<String>)>) -> Vec<Option<String>> {
+        out.into_iter().map(|(_, label)| label).collect()
+    }
+
+    fn some(labels: &[&str]) -> Vec<Option<String>> {
+        labels.iter().map(|l| Some(l.to_string())).collect()
     }
 
     #[test]
-    fn remote_hint_keeps_user_overlap_when_remote_segmentation_misses() {
-        let mut labels = vec!["You".to_string()];
-        apply_source_track_hint(Some("Guest"), true, true, &mut labels);
-
-        assert_eq!(labels, vec!["You", "Guest"]);
+    fn in_room_voice_on_mic_gets_its_own_label() {
+        let result = result_of(vec![seg(0.0, 3.0, 0), seg(4.0, 7.0, 1), seg(4.0, 7.0, 2)], 3);
+        let layout = source_tracks::TrackLayout { mic_speakers: 2, total_speakers: 3 };
+        let naming = source_tracks::SpeakerNaming::new(
+            &result.segments,
+            [0usize].into_iter().collect(),
+            Default::default(),
+            Default::default(),
+        );
+        let rows = vec![
+            row("r1", 0.0, 3.0, "You", Some("mic")),
+            row("r2", 4.0, 7.0, "You", Some("mic")),
+            row("r3", 4.0, 7.0, "Guest", Some("system")),
+        ];
+        let out = label_rows(&rows, &result, Some(&layout), &naming);
+        assert_eq!(labels_of(out), some(&["You", "Speaker 1", "Speaker 2"]));
     }
 
     #[test]
-    fn dual_track_overlap_keeps_you_first_after_remote_clustering() {
-        let mut labels = vec!["Speaker 1".to_string(), "You".to_string()];
-        apply_source_track_hint(Some("Guest"), true, true, &mut labels);
-
-        assert_eq!(labels, vec!["You", "Speaker 1"]);
+    fn rerun_twice_keeps_track_assignment() {
+        let result = result_of(vec![seg(0.0, 3.0, 0), seg(4.0, 7.0, 1), seg(4.0, 7.0, 2)], 3);
+        let layout = source_tracks::TrackLayout { mic_speakers: 2, total_speakers: 3 };
+        let naming = source_tracks::SpeakerNaming::new(
+            &result.segments,
+            [0usize].into_iter().collect(),
+            Default::default(),
+            Default::default(),
+        );
+        let first = vec![
+            row("r1", 0.0, 3.0, "You", Some("mic")),
+            row("r2", 4.0, 7.0, "You", Some("mic")),
+            row("r3", 4.0, 7.0, "Guest", Some("system")),
+        ];
+        let first_out = label_rows(&first, &result, Some(&layout), &naming);
+        let second = vec![
+            row("r1", 0.0, 3.0, "You", Some("mic")),
+            row("r2", 4.0, 7.0, "Speaker 1", Some("mic")),
+            row("r3", 4.0, 7.0, "Speaker 2", Some("system")),
+        ];
+        let second_out = label_rows(&second, &result, Some(&layout), &naming);
+        assert_eq!(first_out, second_out);
     }
 
     #[test]
-    fn mixed_recording_does_not_trust_source_hint() {
-        let mut labels = vec!["Speaker 1".to_string()];
-        apply_source_track_hint(Some("You"), false, true, &mut labels);
-
-        assert_eq!(labels, vec!["Speaker 1"]);
+    fn ambiguous_row_stays_unknown_across_reruns() {
+        let result = result_of(vec![seg(0.0, 4.0, 0), seg(1.0, 4.0, 2)], 3);
+        let layout = source_tracks::TrackLayout { mic_speakers: 1, total_speakers: 3 };
+        let naming = source_tracks::SpeakerNaming::new(
+            &result.segments,
+            [0usize].into_iter().collect(),
+            Default::default(),
+            Default::default(),
+        );
+        let pass1 = label_rows(&[row("r", 0.0, 4.0, "You + Speaker 2", None)], &result, Some(&layout), &naming);
+        assert_eq!(labels_of(pass1), some(&["You + Speaker 1"]));
+        let pass2 = label_rows(&[row("r", 0.0, 4.0, "You + Speaker 1", None)], &result, Some(&layout), &naming);
+        assert_eq!(labels_of(pass2), some(&["You + Speaker 1"]));
     }
 
     #[test]
-    fn explicit_solo_count_suppresses_remote_source_hint() {
-        let mut labels = vec!["You".to_string()];
-        apply_source_track_hint(Some("Guest"), true, false, &mut labels);
+    fn named_row_is_preserved() {
+        let result = result_of(vec![seg(0.0, 4.0, 0)], 1);
+        let naming = source_tracks::SpeakerNaming::new(&result.segments, Default::default(), Default::default(), Default::default());
+        let out = label_rows(&[row("r", 0.0, 4.0, "Alice", Some("mic"))], &result, None, &naming);
+        assert_eq!(labels_of(out), some(&["Alice"]));
+    }
 
-        assert_eq!(labels, vec!["You"]);
+    #[test]
+    fn unlabeled_overlap_keeps_existing_label_and_bad_timing_clears_it() {
+        let result = result_of(vec![seg(0.0, 1.0, 0)], 1);
+        let naming = source_tracks::SpeakerNaming::new(&result.segments, Default::default(), Default::default(), Default::default());
+        let mut untimed = row("b", 0.0, 1.0, "Speaker 4", None);
+        untimed.end = None;
+        let rows = vec![row("a", 5.0, 6.0, "Guest", Some("system")), untimed];
+        let out = label_rows(&rows, &result, None, &naming);
+        assert_eq!(out, vec![("a".to_string(), Some("Guest".to_string())), ("b".to_string(), None)]);
     }
 
     /// Headless evaluation of the diarization pipeline against a real
