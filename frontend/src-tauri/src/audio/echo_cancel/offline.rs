@@ -66,6 +66,21 @@ pub fn write_cleaned_mic_wav(mic_wav: &Path, system_wav: &Path) -> Result<PathBu
     Ok(out)
 }
 
+/// Picks the mic file for post-call analysis (Identify speakers, Learn voice). Inputs are WAVs.
+/// Returns the raw mic when the meeting was not recorded with echo cancellation; otherwise a
+/// cleaned temp WAV, flagged `true` so the caller deletes it on every exit path.
+pub fn mic_for_post_call(folder: &Path, mic_wav: &Path, system_wav: Option<&Path>) -> Result<(PathBuf, bool)> {
+    if !meeting_echo_cancellation(folder) {
+        return Ok((mic_wav.to_path_buf(), false));
+    }
+    match system_wav {
+        Some(system) => Ok((write_cleaned_mic_wav(mic_wav, system)?, true)),
+        None => Err(anyhow!(
+            "This meeting's microphone audio needs the call audio to remove echo, but system.mp4 is missing."
+        )),
+    }
+}
+
 pub(crate) fn write_pcm16_mono(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
     let data_len = (samples.len() * 2) as u32;
     let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
@@ -104,6 +119,71 @@ mod tests {
         assert!(!meeting_echo_cancellation(dir.path()));
         std::fs::write(&meta, r#"{"echo_cancellation": true}"#).unwrap();
         assert!(meeting_echo_cancellation(dir.path()));
+    }
+
+    fn post_call_inputs(dir: &Path) -> (PathBuf, PathBuf) {
+        let mic = dir.join("mic.wav");
+        let system = dir.join("system.wav");
+        write_pcm16_mono(&mic, &vec![0.1; 16_000], 16_000).unwrap();
+        write_pcm16_mono(&system, &vec![0.2; 16_000], 16_000).unwrap();
+        (mic, system)
+    }
+
+    fn file_count(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn post_call_mic_is_raw_when_flag_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mic, system) = post_call_inputs(dir.path());
+        let before = file_count(dir.path());
+        let (path, temp) = mic_for_post_call(dir.path(), &mic, Some(&system)).unwrap();
+        assert_eq!(path, mic);
+        assert!(!temp);
+        assert_eq!(file_count(dir.path()), before);
+    }
+
+    #[test]
+    fn post_call_mic_is_raw_for_flag_false() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("metadata.json"), r#"{"echo_cancellation": false}"#).unwrap();
+        let (mic, system) = post_call_inputs(dir.path());
+        let before = file_count(dir.path());
+        let (path, temp) = mic_for_post_call(dir.path(), &mic, Some(&system)).unwrap();
+        assert_eq!(path, mic);
+        assert!(!temp);
+        assert_eq!(file_count(dir.path()), before);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn post_call_mic_is_cleaned_when_flag_on() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("metadata.json"), r#"{"echo_cancellation": true}"#).unwrap();
+        let (mic, system) = post_call_inputs(dir.path());
+        let mic_bytes = std::fs::read(&mic).unwrap();
+        let (path, temp) = mic_for_post_call(dir.path(), &mic, Some(&system)).unwrap();
+        let exists = path.is_file();
+        let (cleaned, _) = read_wav(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_ne!(path, mic);
+        assert!(temp);
+        assert!(exists);
+        assert_eq!(cleaned.len(), 16_000);
+        assert_eq!(std::fs::read(&mic).unwrap(), mic_bytes);
+    }
+
+    #[test]
+    fn post_call_mic_errors_without_system_track() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("metadata.json"), r#"{"echo_cancellation": true}"#).unwrap();
+        let (mic, _) = post_call_inputs(dir.path());
+        let error = mic_for_post_call(dir.path(), &mic, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "This meeting's microphone audio needs the call audio to remove echo, but system.mp4 is missing."
+        );
     }
 
     #[test]

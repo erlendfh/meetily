@@ -554,6 +554,7 @@ async fn meeting_share(
             "This meeting's microphone audio needs the call audio to remove echo, but system.mp4 is missing.".into(),
         ));
     }
+    let folder_for_blocking = folder.clone();
     let vectors = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
         if !clean_mic {
             return embed_turns(&track, &turns);
@@ -561,7 +562,12 @@ async fn meeting_share(
         let (mic_wav, mic_temp) = super::ensure_wav(&track)?;
         let system = super::ensure_wav(&system_track);
         let cleaned = match &system {
-            Ok((system_wav, _)) => crate::audio::echo_cancel::offline::write_cleaned_mic_wav(&mic_wav, system_wav),
+            Ok((system_wav, _)) => crate::audio::echo_cancel::offline::mic_for_post_call(
+                Path::new(&folder_for_blocking),
+                &mic_wav,
+                Some(system_wav),
+            )
+            .map(|(path, _)| path),
             Err(error) => Err(anyhow::anyhow!(error.to_string())),
         };
         if mic_temp {

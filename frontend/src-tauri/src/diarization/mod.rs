@@ -1345,17 +1345,19 @@ pub async fn diarize_meeting(
 
                 // The recorded flag decides, not the current setting. The raw mic.mp4 is kept on
                 // disk; the cleaned copy is a temp file removed on every exit path below.
-                let (mic_wav, mic_temp) = match parent
-                    .as_deref()
-                    .filter(|folder| crate::audio::echo_cancel::offline::meeting_echo_cancellation(folder))
-                {
-                    Some(_) => match crate::audio::echo_cancel::offline::write_cleaned_mic_wav(&mic_wav, &system_wav) {
-                        Ok(cleaned) => {
+                let (mic_wav, mic_temp) = match parent.as_deref() {
+                    Some(folder) => match crate::audio::echo_cancel::offline::mic_for_post_call(
+                        folder,
+                        &mic_wav,
+                        Some(&system_wav),
+                    ) {
+                        Ok((cleaned, true)) => {
                             if mic_temp {
                                 let _ = std::fs::remove_file(&mic_wav);
                             }
                             (cleaned, true)
                         }
+                        Ok((_, false)) => (mic_wav, mic_temp),
                         Err(error) => {
                             if mic_temp {
                                 let _ = std::fs::remove_file(&mic_wav);
