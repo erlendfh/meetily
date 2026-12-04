@@ -6,6 +6,7 @@
 //! delay itself.
 
 pub mod labs;
+pub mod offline;
 
 /// Echo statistics from the last processed frame. `None` until AEC3 has converged enough to
 /// report a value.

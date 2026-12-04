@@ -153,6 +153,16 @@ otherwise `system.mp4` (NULL counts as system; a tie keeps system). Only other
 speech on the same track spoils a clear turn (`learning_track`, `clear_turns`).
 A missing track file is reported as an error and no profile is written.
 
+Echo-cancelled meetings: a recording made with the echo cancellation lab switch stores
+the raw mic and records `"echo_cancellation": true` in `metadata.json`. Identify Speakers
+(dual-track branch) and Learn voice on the mic track rebuild the cleaned mic offline
+(`audio::echo_cancel::offline::write_cleaned_mic_wav`, mic plus `system.mp4` as far end)
+into a temp WAV deleted on every exit path. The recorded flag decides, not the current
+setting; the system track is never cleaned. A cancellation failure or a missing
+`system.mp4` fails the run with that message; there is no raw-mic fallback. Tests:
+`echo_cancel::offline` (flag parsing, rate mismatch, macOS round trip). The consumer
+wiring has no automated test (it needs ffmpeg and diarization models).
+
 ## Unchanged
 
 - Live recording with Nemotron: the microphone is still labeled "You" and system

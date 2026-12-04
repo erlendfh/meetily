@@ -1072,7 +1072,7 @@ fn extract_manual_speaker_names(label: &str) -> Vec<String> {
 
 /// Decode any supported audio container to a temporary 16 kHz mono WAV using
 /// the bundled ffmpeg. Returns the original path unchanged if it's already WAV.
-fn ensure_wav(path: &Path) -> Result<(PathBuf, bool)> {
+pub(crate) fn ensure_wav(path: &Path) -> Result<(PathBuf, bool)> {
     if path
         .extension()
         .and_then(|e| e.to_str())
@@ -1341,6 +1341,32 @@ pub async fn diarize_meeting(
                         }
                         return Err(error);
                     }
+                };
+
+                // The recorded flag decides, not the current setting. The raw mic.mp4 is kept on
+                // disk; the cleaned copy is a temp file removed on every exit path below.
+                let (mic_wav, mic_temp) = match parent
+                    .as_deref()
+                    .filter(|folder| crate::audio::echo_cancel::offline::meeting_echo_cancellation(folder))
+                {
+                    Some(_) => match crate::audio::echo_cancel::offline::write_cleaned_mic_wav(&mic_wav, &system_wav) {
+                        Ok(cleaned) => {
+                            if mic_temp {
+                                let _ = std::fs::remove_file(&mic_wav);
+                            }
+                            (cleaned, true)
+                        }
+                        Err(error) => {
+                            if mic_temp {
+                                let _ = std::fs::remove_file(&mic_wav);
+                            }
+                            if system_temp {
+                                let _ = std::fs::remove_file(&system_wav);
+                            }
+                            return Err(error);
+                        }
+                    },
+                    None => (mic_wav, mic_temp),
                 };
 
                 let dual_result = diarize_dual_tracks(
