@@ -6,6 +6,7 @@ use super::common::{create_transcript_segments, split_segment_at_silence, write_
 use super::constants::AUDIO_EXTENSIONS;
 use crate::config::{DEFAULT_WHISPER_MODEL, DEFAULT_PARAKEET_MODEL};
 use crate::database::models::DateTimeUtc;
+use crate::database::repositories::voices;
 use crate::diarization::source_tracks::SourceTrack;
 use crate::database::repositories::vocabulary::VocabularyRepository;
 use crate::parakeet_engine::ParakeetEngine;
@@ -691,30 +692,7 @@ async fn run_retranscription<R: Runtime>(
             .map_err(|e| anyhow!("Failed to repair meeting recording start: {}", e))?;
     }
 
-    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
-        .bind(&meeting_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
-
-    for segment in &segments {
-        sqlx::query(
-            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker, source_type)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        )
-        .bind(&segment.id)
-        .bind(&meeting_id)
-        .bind(&segment.text)
-        .bind(&segment.timestamp)
-        .bind(segment.audio_start_time)
-        .bind(segment.audio_end_time)
-        .bind(segment.duration)
-        .bind(&segment.speaker)
-        .bind(&segment.source_type)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
-    }
+    replace_meeting_transcripts(&mut tx, &meeting_id, &segments).await?;
 
     tx.commit().await
         .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
@@ -756,6 +734,52 @@ async fn run_retranscription<R: Runtime>(
         duration_seconds,
         language,
     })
+}
+
+/// Swaps a meeting's lines for the regenerated ones inside the caller's
+/// transaction, keeping the voice tables in step with them.
+///
+/// The slots reference the lines being replaced, so they go first. Voices stay:
+/// person-linked ones keep their contact, and the rest are pruned afterwards if
+/// no new line uses them.
+pub(crate) async fn replace_meeting_transcripts(
+    tx: &mut sqlx::SqliteConnection,
+    meeting_id: &str,
+    segments: &[crate::api::TranscriptSegment],
+) -> Result<()> {
+    voices::delete_line_voices(tx, meeting_id)
+        .await
+        .map_err(|e| anyhow!("Failed to delete existing speaker voices: {}", e))?;
+    sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?")
+        .bind(meeting_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
+
+    for segment in segments {
+        sqlx::query(
+            "INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker, source_type)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        .bind(&segment.id)
+        .bind(meeting_id)
+        .bind(&segment.text)
+        .bind(&segment.timestamp)
+        .bind(segment.audio_start_time)
+        .bind(segment.audio_end_time)
+        .bind(segment.duration)
+        .bind(&segment.speaker)
+        .bind(&segment.source_type)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
+        voices::write_line_voices(tx, meeting_id, &segment.id, segment.speaker.as_deref())
+            .await
+            .map_err(|e| anyhow!("Failed to save speaker voices: {}", e))?;
+    }
+    voices::finish_rebuild(tx, meeting_id)
+        .await
+        .map_err(|e| anyhow!("Failed to update speaker voices: {}", e))
 }
 
 /// Emit progress event
@@ -1507,5 +1531,61 @@ mod tests {
         // Non-audio formats
         assert!(!AUDIO_EXTENSIONS.contains(&"txt"));
         assert!(!AUDIO_EXTENSIONS.contains(&"pdf"));
+    }
+
+    #[tokio::test]
+    async fn retranscription_replaces_slots_prunes_voices_and_keeps_named_people() {
+        use crate::database::repositories::voices::test_support::*;
+        let pool = migrated_pool().await;
+        add_meeting(&pool, "m1").await;
+        add_person(&pool, "p1", "Alice").await;
+        add_line(&pool, "m1", "old1", "Alice", Some("system")).await;
+        add_line(&pool, "m1", "old2", "Speaker 2", Some("system")).await;
+        add_line(&pool, "m1", "old3", "Speaker 3", Some("system")).await;
+        crate::database::repositories::person::PeopleRepository::rename_meeting_speaker(&pool, "m1", "Speaker 3", "Speaker 2").await.unwrap();
+        sqlx::query("UPDATE meeting_voices SET person_id = 'p1' WHERE label = 'Alice'").execute(&pool).await.unwrap();
+
+        let segment = |id: &str, speaker: &str, source: &str| crate::api::TranscriptSegment {
+            id: id.into(),
+            text: "new".into(),
+            timestamp: "2026-09-27T00:00:00Z".into(),
+            audio_start_time: Some(0.0),
+            audio_end_time: Some(1.0),
+            duration: Some(1.0),
+            speaker: Some(speaker.into()),
+            source_type: Some(source.into()),
+            sequence_id: None,
+        };
+        let mut tx = pool.begin().await.unwrap();
+        replace_meeting_transcripts(
+            &mut tx,
+            "m1",
+            &[segment("n1", "You", "mic"), segment("n2", "Speaker 3", "system")],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let slots_for_old: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transcript_voices WHERE transcript_id LIKE 'old%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(slots_for_old, 0);
+        // Speaker 3 was merged away before; it has lines again, so it shows itself.
+        assert_eq!(speaker(&pool, "n2").await.as_deref(), Some("Speaker 3"));
+        let labels: Vec<(String, Option<String>)> = sqlx::query_as("SELECT label, person_id FROM meeting_voices ORDER BY label")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        // Alice has no lines but keeps her contact; the unused Speaker 2 is gone.
+        assert_eq!(
+            labels,
+            vec![
+                ("Alice".to_string(), Some("p1".to_string())),
+                ("Speaker 3".to_string(), None),
+                ("You".to_string(), None),
+            ]
+        );
+        assert_cache_consistent(&pool).await;
     }
 }

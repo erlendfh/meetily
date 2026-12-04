@@ -33,6 +33,8 @@ import { useWaveform } from '@/hooks/useWaveform';
 import { useLabs } from '@/hooks/useLabs';
 import { cleanTranscriptText } from '@/lib/labs';
 import { useUserName } from '@/hooks/useUserName';
+import { undoToastAction, type UndoableSpeakerChange } from '@/lib/speaker-undo';
+import { RecentMerges } from '@/components/people/RecentMerges';
 import { announceChange, getMeetingGroup, setMeetingGroup } from '@/lib/workspace-api';
 import { deleteMeetings, renameMeeting } from '@/lib/meeting-actions';
 import { displayTitle } from '@/lib/meeting-titles';
@@ -339,8 +341,11 @@ export default function PageContent({
     audio.seek(focusTime);
   }, [focusTime, audio]);
 
+  // Bumped after every speaker change so "Recent merges" reloads.
+  const [mergesVersion, setMergesVersion] = useState(0);
   const refreshAfterSpeakerChange = useCallback(
     async (rename?: { from: string; to: string; removedName: boolean }) => {
+      setMergesVersion((version) => version + 1);
       await onRefetchTranscripts?.();
       announceChange('people');
       if (rename && meetingData.aiSummary) {
@@ -358,8 +363,10 @@ export default function PageContent({
 
   const mergeSpeakers = async (source: string, target: string) => {
     try {
-      await invoke('rename_meeting_speaker', { meetingId: meeting.id, from: source, to: target });
-      toast.success(`Merged ${displaySpeaker(source, userName)} into ${displaySpeaker(target, userName)}`);
+      const result = await invoke<UndoableSpeakerChange | null>('rename_meeting_speaker', { meetingId: meeting.id, from: source, to: target });
+      toast.success(`Merged ${displaySpeaker(source, userName)} into ${displaySpeaker(target, userName)}`, {
+        action: undoToastAction(meeting.id, result, () => refreshAfterSpeakerChange()),
+      });
       await refreshAfterSpeakerChange({ from: source, to: target, removedName: false });
     } catch (error) {
       toast.error('Could not merge the speakers', { description: error instanceof Error ? error.message : String(error) });
@@ -424,6 +431,8 @@ export default function PageContent({
         }}
         onTranscriptChanged={() => refreshAfterSpeakerChange()}
       />
+
+      <RecentMerges meetingId={meeting.id} refreshKey={mergesVersion} onUndone={() => refreshAfterSpeakerChange()} />
 
       <div
         ref={frameRef}
@@ -541,6 +550,7 @@ export default function PageContent({
         speakers={speakers.map((speaker) => speaker.label)}
         onRenamed={(rename) => refreshAfterSpeakerChange(rename)}
         onMerge={mergeSpeakers}
+        onUndone={() => refreshAfterSpeakerChange()}
         colorIndexOf={colorIndexOf}
       />
       <TemplateEditorModal

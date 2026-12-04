@@ -12,6 +12,7 @@ use sqlx::SqlitePool;
 
 use super::models::DiarizationModels;
 use super::source_tracks::SourceTrack;
+use crate::database::repositories::voices::{live_person_voices_cte, LiveScope};
 
 const MODEL: &str = "wespeaker-resnet34-LM/lda-128";
 const MATCH_THRESHOLD: f32 = 0.80;
@@ -396,6 +397,89 @@ fn clear_turns(rows: &[LearnRow], speaker: &str, track: SourceTrack) -> Vec<(f64
         .collect()
 }
 
+/// The live person-linked voice a name resolves to in a meeting, as
+/// (voice id, contact id, contact name). Follows merges, so a merged-away
+/// label finds nothing, and a voice without lines is not "on the call".
+async fn person_voice(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    label: &str,
+) -> Result<Option<(String, String, String)>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "{} SELECT lv.voice_id, p.id, p.display_name \
+         FROM live_person_voices lv JOIN people p ON p.id = lv.person_id \
+         WHERE lv.meeting_id = ? AND lv.label = ?",
+        live_person_voices_cte(LiveScope::Meeting)
+    ))
+    .bind(meeting_id)
+    .bind(meeting_id)
+    .bind(label)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The meeting's lines as voice learning sees them. A line belongs to `speaker`
+/// when it has slots and every one resolves to `voice_id` (through merges and
+/// reassignments), not when its cached text matches. Every other line keeps its
+/// cached text, so a shared "A + B" turn still counts as overlap. Lines with no
+/// slots at all (written before voices existed) keep the old text match, which
+/// is the only way they can be attributed.
+async fn learn_rows(
+    pool: &SqlitePool,
+    meeting_id: &str,
+    voice_id: &str,
+    speaker: &str,
+) -> Result<Vec<LearnRow>, sqlx::Error> {
+    let rows: Vec<(String, Option<f64>, Option<f64>, Option<String>, bool)> = sqlx::query_as(&format!(
+        "{} SELECT COALESCE(t.speaker, ''), t.audio_start_time, t.audio_end_time, t.source_type, \
+                (EXISTS (SELECT 1 FROM transcript_voices tv WHERE tv.transcript_id = t.id) \
+                 AND NOT EXISTS (SELECT 1 FROM transcript_voices tv WHERE tv.transcript_id = t.id \
+                    AND COALESCE((SELECT r.voice_id FROM resolved r \
+                                  WHERE r.start_id = COALESCE(tv.assigned_voice_id, tv.detected_voice_id)), '') <> ?)) \
+         FROM transcripts t WHERE t.meeting_id = ? ORDER BY t.audio_start_time",
+        live_person_voices_cte(LiveScope::Meeting)
+    ))
+    .bind(meeting_id)
+    .bind(voice_id)
+    .bind(meeting_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(label, start, end, source_type, owned)| LearnRow {
+            label: if owned { speaker.to_string() } else { label },
+            start,
+            end,
+            // Unknown provenance is treated as call audio, as before tracks were stored.
+            track: source_type.as_deref().and_then(SourceTrack::from_db).unwrap_or(SourceTrack::System),
+        })
+        .collect())
+}
+
+/// The meetings (and voice labels) to learn a contact from: newest first, only
+/// meetings where one of their voices still has lines.
+async fn person_meetings(
+    pool: &SqlitePool,
+    person_id: &str,
+    meeting_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "{} SELECT lv.meeting_id, lv.label FROM live_person_voices lv \
+         JOIN meetings m ON m.id = lv.meeting_id \
+         WHERE lv.person_id = ? AND (? IS NULL OR lv.meeting_id = ?) \
+         ORDER BY m.created_at DESC, lv.label LIMIT ?",
+        live_person_voices_cte(LiveScope::Person)
+    ))
+    .bind(person_id)
+    .bind(person_id)
+    .bind(meeting_id)
+    .bind(meeting_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 /// One meeting's share of a named speaker's voice, with the contact it
 /// belongs to.
 async fn meeting_share(
@@ -417,13 +501,12 @@ async fn meeting_share(
         }
         return Err(Meeting("Only a named speaker on the call can have a voice profile.".into()));
     }
-    let mut identity: Option<(String, String)> = sqlx::query_as(
-        "SELECT p.id, p.display_name FROM person_speakers ps JOIN people p ON p.id = ps.person_id \
-         WHERE ps.meeting_id = ? AND ps.speaker_label = ?",
-    ).bind(meeting_id).bind(speaker).fetch_optional(pool).await.map_err(failed)?;
+    let mut identity = person_voice(pool, meeting_id, speaker).await.map_err(failed)?;
     if identity.is_none() {
-        // Older saves and names entered during live capture can have the name
-        // on transcript rows without a durable person_speakers link.
+        // Legacy safety: older saves and names entered during live capture can
+        // have the name on transcript rows without a person-linked voice. The
+        // rename links (or creates) the voice; the lookup below then decides
+        // whether it has lines.
         let saved: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM transcripts WHERE meeting_id = ? AND speaker = ?",
         ).bind(meeting_id).bind(speaker).fetch_one(pool).await.map_err(failed)?;
@@ -433,27 +516,13 @@ async fn meeting_share(
         crate::database::repositories::person::PeopleRepository::rename_meeting_speaker(
             pool, meeting_id, speaker, speaker,
         ).await.map_err(|error| Meeting(format!("Could not link the named speaker: {error}")))?;
-        identity = sqlx::query_as(
-            "SELECT p.id, p.display_name FROM person_speakers ps JOIN people p ON p.id = ps.person_id \
-             WHERE ps.meeting_id = ? AND ps.speaker_label = ?",
-        ).bind(meeting_id).bind(speaker).fetch_optional(pool).await.map_err(failed)?;
+        identity = person_voice(pool, meeting_id, speaker).await.map_err(failed)?;
     }
-    let (person_id, name) = identity.ok_or_else(|| Meeting("Could not link this named speaker to a contact.".into()))?;
+    let (voice_id, person_id, name) = identity.ok_or_else(|| Meeting("Could not link this named speaker to a contact.".into()))?;
     let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
         .bind(meeting_id).fetch_optional(pool).await.map_err(failed)?.flatten();
     let folder = folder.ok_or_else(|| Meeting("This meeting has no saved audio.".into()))?;
-    let rows: Vec<(String, Option<f64>, Option<f64>, Option<String>)> = sqlx::query_as(
-        "SELECT COALESCE(speaker, ''), audio_start_time, audio_end_time, source_type FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time",
-    ).bind(meeting_id).fetch_all(pool).await.map_err(failed)?;
-    let rows: Vec<LearnRow> = rows.into_iter()
-        .map(|(label, start, end, source_type)| LearnRow {
-            label,
-            start,
-            end,
-            // Unknown provenance is treated as call audio, as before tracks were stored.
-            track: source_type.as_deref().and_then(SourceTrack::from_db).unwrap_or(SourceTrack::System),
-        })
-        .collect();
+    let rows = learn_rows(pool, meeting_id, &voice_id, speaker).await.map_err(failed)?;
     let learn_track = learning_track(&rows, speaker);
     let track = match learn_track {
         SourceTrack::Mic => PathBuf::from(&folder).join("mic.mp4"),
@@ -533,13 +602,8 @@ pub async fn enroll_person_voice(
     let name: String = sqlx::query_scalar("SELECT display_name FROM people WHERE id = ?")
         .bind(&person_id).fetch_optional(pool).await.map_err(|error| error.to_string())?
         .ok_or("Contact not found")?;
-    let meetings: Vec<(String, String)> = sqlx::query_as(
-        "SELECT ps.meeting_id, ps.speaker_label FROM person_speakers ps \
-         JOIN meetings m ON m.id = ps.meeting_id \
-         WHERE ps.person_id = ? AND (? IS NULL OR ps.meeting_id = ?) \
-         ORDER BY m.created_at DESC LIMIT ?",
-    ).bind(&person_id).bind(&meeting_id).bind(&meeting_id).bind(MAX_SOURCES as i64)
-        .fetch_all(pool).await.map_err(|error| error.to_string())?;
+    let meetings = person_meetings(pool, &person_id, meeting_id.as_deref(), MAX_SOURCES as i64)
+        .await.map_err(|error| error.to_string())?;
     if meetings.is_empty() {
         return Err(format!("{name} is not named as a speaker in a saved meeting yet."));
     }
@@ -820,5 +884,60 @@ mod tests {
     fn a_voice_needs_two_clear_turns() {
         assert!(build_profile("p1".into(), "Alice".into(), vec![share("m1", 0, 1)]).is_err());
         assert!(build_profile("p1".into(), "Alice".into(), vec![share("m1", 0, 1), share("m2", 0, 1)]).is_ok());
+    }
+
+    use crate::database::repositories::voices::test_support::{add_line, add_meeting, add_person, migrated_pool, people_scenario, voice_id};
+
+    #[tokio::test]
+    async fn named_voice_lookup_follows_merges_and_requires_lines() {
+        let pool = migrated_pool().await;
+        people_scenario(&pool).await;
+        let alice = person_voice(&pool, "m1", "Alice").await.unwrap().unwrap();
+        assert_eq!((alice.1.as_str(), alice.2.as_str()), ("p-alice", "Alice"));
+        assert!(person_voice(&pool, "m1", "Bob").await.unwrap().is_some());
+        // Merged away, no lines, emptied by a reassignment, and unlinked.
+        for label in ["Carol", "Dave", "Erin", "Speaker 5", "Speaker 2"] {
+            assert!(person_voice(&pool, "m1", label).await.unwrap().is_none(), "{label}");
+        }
+
+        let alice_id = voice_id(&pool, "m1", "Alice").await;
+        let tracked = person_meetings(&pool, "p-alice", None, 10).await.unwrap();
+        assert_eq!(tracked, [("m1".to_string(), "Alice".to_string())]);
+        for person in ["p-carol", "p-dave", "p-erin"] {
+            assert!(person_meetings(&pool, person, None, 10).await.unwrap().is_empty(), "{person}");
+        }
+        assert!(person_meetings(&pool, "p-alice", Some("other"), 10).await.unwrap().is_empty());
+        assert_eq!(alice.0, alice_id);
+    }
+
+    #[tokio::test]
+    async fn learning_rows_follow_slots_not_label_text() {
+        let pool = migrated_pool().await;
+        add_meeting(&pool, "m1").await;
+        add_person(&pool, "p-alice", "Alice").await;
+        add_line(&pool, "m1", "a", "Alice", Some("system")).await;
+        add_line(&pool, "m1", "b", "Speaker 5", Some("system")).await;
+        add_line(&pool, "m1", "c", "Speaker 6", Some("system")).await;
+        add_line(&pool, "m1", "d", "Alice + Speaker 6", Some("system")).await;
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("UPDATE meeting_voices SET person_id = 'p-alice' WHERE label = 'Alice'").execute(&mut *conn).await.unwrap();
+        // Speaker 5 is merged into Alice; Speaker 6's line "c" is moved to Alice
+        // by reassignment, which also renames its cached text.
+        let (alice, five) = (voice_id(&pool, "m1", "Alice").await, voice_id(&pool, "m1", "Speaker 5").await);
+        crate::database::repositories::voices::merge_voice(&mut conn, "m1", &five, &alice, "voice").await.unwrap();
+        crate::database::repositories::voices::recompute_through(&mut conn, "m1", &[five]).await.unwrap();
+        crate::database::repositories::voices::reassign_slot(&mut conn, "m1", "c", 0, &alice).await.unwrap();
+        drop(conn);
+        // A legacy line: text only, no slots.
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, speaker, source_type) VALUES ('legacy', 'm1', 'w', 'now', 'Alice', 'mic')")
+            .execute(&pool).await.unwrap();
+
+        let rows = learn_rows(&pool, "m1", &alice, "Alice").await.unwrap();
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
+        // Lines a, b (merged), c (reassigned) and the legacy text match are
+        // Alice's; the shared "Alice + Speaker 6" turn stays overlap.
+        assert_eq!(labels.iter().filter(|label| **label == "Alice").count(), 4, "{labels:?}");
+        assert!(labels.contains(&"Alice + Speaker 6"));
+        assert_eq!(rows.len(), 5);
     }
 }

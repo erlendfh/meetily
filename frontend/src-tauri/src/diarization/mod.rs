@@ -723,6 +723,70 @@ pub struct MeetingSpeakerRenameResult {
     pub speaker: String,
     pub count: u64,
     pub removed_name: bool,
+    /// Present after "Merge into ..." when the merge can be undone with
+    /// `undo_voice_merge`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_voice_id: Option<String>,
+    /// Present with `slot` after a single-line reassignment, for
+    /// `undo_transcript_reassignment`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<i64>,
+}
+
+impl From<crate::database::repositories::person::SpeakerRenameOutcome> for MeetingSpeakerRenameResult {
+    fn from(outcome: crate::database::repositories::person::SpeakerRenameOutcome) -> Self {
+        Self {
+            speaker: outcome.speaker,
+            count: outcome.count,
+            removed_name: outcome.removed_name,
+            merged_voice_id: outcome.merged_voice_id,
+            transcript_id: outcome.transcript_id,
+            slot: outcome.slot,
+        }
+    }
+}
+
+/// Rewrites the meeting folder's `transcripts.json` from the database so the
+/// exported speaker labels follow the cache after a speaker edit. Best effort:
+/// the database is the source of truth and the file is regenerated on the next
+/// change.
+async fn mirror_transcripts_json(pool: &sqlx::SqlitePool, meeting_id: &str) {
+    let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
+        .bind(meeting_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    let Some(folder) = folder.map(PathBuf::from).filter(|p| p.is_dir()) else { return };
+    let rows = sqlx::query_as::<_, (String, String, String, Option<f64>, Option<f64>, Option<f64>, Option<String>, Option<String>)>(
+        "SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker, source_type FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC",
+    )
+    .bind(meeting_id)
+    .fetch_all(pool)
+    .await;
+    let Ok(rows) = rows else { return };
+    let segments: Vec<crate::api::TranscriptSegment> = rows
+        .into_iter()
+        .map(|(id, text, timestamp, audio_start_time, audio_end_time, duration, speaker, source_type)| {
+            crate::api::TranscriptSegment {
+                id,
+                text,
+                timestamp,
+                audio_start_time,
+                audio_end_time,
+                duration,
+                speaker,
+                source_type,
+                sequence_id: None,
+            }
+        })
+        .collect();
+    if let Err(error) = crate::audio::common::write_transcripts_json(&folder, &segments) {
+        log::warn!("Could not refresh transcripts.json for meeting {}: {}", meeting_id, error);
+    }
 }
 
 #[tauri::command]
@@ -746,11 +810,8 @@ pub async fn rename_meeting_speaker(
         "🧑‍🤝‍🧑 Renamed speaker '{}' → '{}' across {} segments of meeting {}",
         from, outcome.speaker, outcome.count, meeting_id
     );
-    Ok(MeetingSpeakerRenameResult {
-        speaker: outcome.speaker,
-        count: outcome.count,
-        removed_name: outcome.removed_name,
-    })
+    mirror_transcripts_json(state.db_manager.pool(), &meeting_id).await;
+    Ok(outcome.into())
 }
 
 /// Move a single transcript line to another speaker. The rest of that label stays put.
@@ -772,11 +833,90 @@ pub async fn reassign_transcript_speaker(
     )
     .await
     .map_err(|e| format!("Failed to move this line: {}", e))?;
-    Ok(MeetingSpeakerRenameResult {
-        speaker: outcome.speaker,
-        count: outcome.count,
-        removed_name: outcome.removed_name,
-    })
+    mirror_transcripts_json(state.db_manager.pool(), &meeting_id).await;
+    Ok(outcome.into())
+}
+
+/// Result of undoing a whole-meeting merge.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceMergeUndoResult {
+    pub voice_id: String,
+    /// The label the voice shows again.
+    pub label: String,
+    /// Lines whose speaker text was recomputed.
+    pub count: u64,
+}
+
+/// Result of undoing a single-line reassignment.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReassignmentUndoResult {
+    pub transcript_id: String,
+    pub slot: i64,
+    /// The line's speaker text after the undo.
+    pub speaker: Option<String>,
+}
+
+/// Give a merged-away voice its lines back.
+#[tauri::command]
+pub async fn undo_voice_merge(
+    state: tauri::State<'_, crate::state::AppState>,
+    meeting_id: String,
+    voice_id: String,
+) -> Result<VoiceMergeUndoResult, String> {
+    let _operation_guard = operation_guard().await;
+    let pool = state.db_manager.pool();
+    let fail = |e: sqlx::Error| format!("Failed to undo the merge: {}", e);
+    let mut tx = pool.begin().await.map_err(fail)?;
+    let count = crate::database::repositories::voices::undo_voice_merge(&mut tx, &meeting_id, &voice_id)
+        .await
+        .map_err(fail)?;
+    let label: String = sqlx::query_scalar("SELECT label FROM meeting_voices WHERE id = ?")
+        .bind(&voice_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(fail)?;
+    tx.commit().await.map_err(fail)?;
+    mirror_transcripts_json(pool, &meeting_id).await;
+    Ok(VoiceMergeUndoResult { voice_id, label, count })
+}
+
+/// Return one slot of one line to the voice the diarizer detected.
+#[tauri::command]
+pub async fn undo_transcript_reassignment(
+    state: tauri::State<'_, crate::state::AppState>,
+    meeting_id: String,
+    transcript_id: String,
+    slot: i64,
+) -> Result<ReassignmentUndoResult, String> {
+    let _operation_guard = operation_guard().await;
+    let pool = state.db_manager.pool();
+    let fail = |e: sqlx::Error| format!("Failed to undo moving this line: {}", e);
+    let mut tx = pool.begin().await.map_err(fail)?;
+    crate::database::repositories::voices::undo_reassignment(&mut tx, &meeting_id, &transcript_id, slot)
+        .await
+        .map_err(fail)?;
+    let speaker: Option<String> = sqlx::query_scalar("SELECT speaker FROM transcripts WHERE id = ?")
+        .bind(&transcript_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(fail)?;
+    tx.commit().await.map_err(fail)?;
+    mirror_transcripts_json(pool, &meeting_id).await;
+    Ok(ReassignmentUndoResult { transcript_id, slot, speaker })
+}
+
+/// The meeting's undoable speaker merges, newest first. Contact merges and
+/// voices with no lines are not listed.
+#[tauri::command]
+pub async fn list_recent_voice_merges(
+    state: tauri::State<'_, crate::state::AppState>,
+    meeting_id: String,
+) -> Result<Vec<crate::database::repositories::voices::RecentMerge>, String> {
+    crate::database::repositories::voices::recent_merges(state.db_manager.pool(), &meeting_id)
+        .await
+        .map_err(|e| format!("Failed to list speaker merges: {}", e))
 }
 
 /// Run diarization on a recording and return speaker-labeled time segments.
@@ -1298,13 +1438,12 @@ pub async fn diarize_meeting(
     // Names the user gave speakers (on transcript lines, or linked contacts)
     // are matched to the new voice clusters, so a rerun carries each name to
     // the rest of that person's lines instead of falling back to "Speaker N".
-    let registered_speakers: Vec<String> = sqlx::query_scalar(
-        "SELECT speaker_label FROM person_speakers WHERE meeting_id = ?",
-    )
-    .bind(&meeting_id)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    // Only effective, person-linked voices that still have lines: a merged-away
+    // voice or one emptied by a reassignment has nothing to match to a cluster.
+    let registered_speakers: Vec<String> =
+        crate::database::repositories::voices::live_person_labels(pool, &meeting_id)
+            .await
+            .unwrap_or_default();
 
     // Each range remembers its row's capture track (None = unknown) so a name
     // heard on the microphone is only matched to a microphone cluster.
@@ -1373,16 +1512,15 @@ pub async fn diarize_meeting(
         if !used_names.contains(name.as_str()) {
             continue;
         }
-        if let Err(error) = sqlx::query(
-            "INSERT OR IGNORE INTO person_speakers (person_id, meeting_id, speaker_label) \
-             SELECT id, ?, ? FROM people WHERE id = ?",
-        )
-        .bind(&meeting_id)
-        .bind(&name)
-        .bind(&person_id)
-        .execute(pool)
-        .await
-        {
+        let linked = match pool.acquire().await {
+            Ok(mut conn) => crate::database::repositories::voices::link_person_if_unlinked(
+                &mut conn, &meeting_id, &name, &person_id,
+            )
+            .await
+            .map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = linked {
             log::warn!("Could not link a matched voice to its contact: {error}");
         }
     }
@@ -1408,34 +1546,7 @@ pub async fn diarize_meeting(
     }
 
     // Mirror the new labels into the meeting folder's transcripts.json.
-    if let Some(ref folder) = folder_path {
-        let p = PathBuf::from(folder);
-        if p.is_dir() {
-            if let Ok(db_transcripts) = sqlx::query_as::<_, (String, String, String, Option<f64>, Option<f64>, Option<f64>, Option<String>)>(
-                "SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time ASC"
-            )
-            .bind(&meeting_id)
-            .fetch_all(pool)
-            .await
-            {
-                let segments_to_write: Vec<crate::api::TranscriptSegment> = db_transcripts
-                    .into_iter()
-                    .map(|(tid, text, ts, s, e, d, spk)| crate::api::TranscriptSegment {
-                        id: tid,
-                        text,
-                        timestamp: ts,
-                        audio_start_time: s,
-                        audio_end_time: e,
-                        duration: d,
-                        speaker: spk,
-                        // Only the transcripts.json export is built here; the DB row keeps its provenance.
-                        source_type: None,
-                    })
-                    .collect();
-                let _ = crate::audio::common::write_transcripts_json(&p, &segments_to_write);
-            }
-        }
-    }
+    mirror_transcripts_json(pool, &meeting_id).await;
     if preserved > 0 {
         log::info!(
             "🧑‍🤝‍🧑 Kept {} speaker label(s) named by the user",
@@ -1457,16 +1568,37 @@ pub async fn diarize_meeting(
     })
 }
 
-async fn persist_speaker_labels(
+/// Writes a rerun's labels and rebuilds the meeting's voices from them.
+///
+/// The old clusters are replaced, so their slots and every voice that is not a
+/// person's go. A person-linked voice stays and keeps its contact, so a name
+/// carried forward by `match_manual_names` lands on the same row. Merged-away
+/// voices go too: a merge between generated voices no longer means anything
+/// once the cluster numbers change. Only effective person-linked voices are kept.
+/// A merged-away voice's link survives only when it was a contact merge, which
+/// gives the link to the voice it merged into. A contact merged into an unnamed
+/// speaker therefore has no linked voice left after a rerun and is dropped from
+/// that meeting.
+pub(crate) async fn persist_speaker_labels(
     pool: &sqlx::SqlitePool,
     meeting_id: &str,
     updates: Vec<(String, Option<String>)>,
 ) -> Result<()> {
+    use crate::database::repositories::voices;
     let mut tx = pool.begin().await?;
+    voices::delete_line_voices(&mut tx, meeting_id).await?;
+    sqlx::query(
+        "DELETE FROM meeting_voices WHERE meeting_id = ? AND (merged_into_id IS NOT NULL OR person_id IS NULL)",
+    )
+    .bind(meeting_id)
+    .execute(&mut *tx)
+    .await?;
     for (id, label) in updates {
         sqlx::query("UPDATE transcripts SET speaker = ? WHERE id = ? AND meeting_id = ?")
-            .bind(label).bind(id).bind(meeting_id).execute(&mut *tx).await?;
+            .bind(&label).bind(&id).bind(meeting_id).execute(&mut *tx).await?;
+        voices::write_line_voices(&mut tx, meeting_id, &id, label.as_deref()).await?;
     }
+    voices::finish_rebuild(&mut tx, meeting_id).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1705,9 +1837,16 @@ mod tests {
 
     #[tokio::test]
     async fn label_reruns_preserve_text_timing_and_rollback_as_a_unit() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE transcripts(id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT, audio_start_time REAL, audio_end_time REAL, speaker TEXT CHECK(speaker != 'invalid'), source_type TEXT)").execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,audio_start_time,audio_end_time,speaker) VALUES ('a','m','Hello. 世界! Second turn.',1.25,9.5,'Guest'),('a-split-1','m','Retain this old row too.',9.5,12.0,'Guest'),('other','other','Private other meeting',0,1,'Named')").execute(&pool).await.unwrap();
+        let pool = crate::database::repositories::voices::test_support::migrated_pool().await;
+        sqlx::raw_sql(
+            "CREATE TRIGGER reject_invalid BEFORE UPDATE OF speaker ON transcripts WHEN NEW.speaker = 'invalid' \
+             BEGIN SELECT RAISE(ABORT, 'invalid label'); END; \
+             INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,audio_end_time,speaker) VALUES \
+               ('a','m','Hello. 世界! Second turn.','t',1.25,9.5,'Guest'),('a-split-1','m','Retain this old row too.','t',9.5,12.0,'Guest'),('other','other','Private other meeting','t',0,1,'Named');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         for label in ["Speaker 1", "You + Speaker 2"] {
             persist_speaker_labels(&pool,"m",vec![("a".into(),Some(label.into())),("other".into(),Some(label.into()))]).await.unwrap();
         }
@@ -1715,10 +1854,89 @@ mod tests {
         assert_eq!(rows.len(),3);
         assert_eq!(rows[0],("a".into(),"Hello. 世界! Second turn.".into(),1.25,9.5));
         assert_eq!(rows[1].1,"Retain this old row too.");
+        let voices_before: Vec<(String, String)> = sqlx::query_as("SELECT meeting_id, label FROM meeting_voices ORDER BY 1, 2").fetch_all(&pool).await.unwrap();
         let failed = persist_speaker_labels(&pool,"m",vec![("a".into(),Some("Speaker 3".into())),("a-split-1".into(),Some("invalid".into()))]).await;
         assert!(failed.is_err());
         let labels: Vec<String> = sqlx::query_scalar("SELECT speaker FROM transcripts ORDER BY id").fetch_all(&pool).await.unwrap();
         assert_eq!(labels,vec!["You + Speaker 2","Guest","Named"]);
+        let voices_after: Vec<(String, String)> = sqlx::query_as("SELECT meeting_id, label FROM meeting_voices ORDER BY 1, 2").fetch_all(&pool).await.unwrap();
+        assert_eq!(voices_before, voices_after);
+    }
+
+    #[tokio::test]
+    async fn mirrored_transcripts_json_keeps_capture_provenance() {
+        use crate::database::repositories::voices::test_support::*;
+        let pool = migrated_pool().await;
+        add_meeting(&pool, "m1").await;
+        let dir = tempfile::tempdir().unwrap();
+        sqlx::query("UPDATE meetings SET folder_path = ? WHERE id = 'm1'")
+            .bind(dir.path().to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        add_line(&pool, "m1", "mic", "You", Some("mic")).await;
+        add_line(&pool, "m1", "sys", "Speaker 1", Some("system")).await;
+        add_line(&pool, "m1", "old", "Speaker 2", None).await;
+        sqlx::query("UPDATE transcripts SET audio_start_time = CASE id WHEN 'mic' THEN 1 WHEN 'sys' THEN 2 ELSE 3 END")
+            .execute(&pool)
+            .await
+            .unwrap();
+        mirror_transcripts_json(&pool, "m1").await;
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("transcripts.json")).unwrap()).unwrap();
+        let segments = &json["segments"];
+        assert_eq!(segments[0]["source_type"], "mic");
+        assert_eq!(segments[1]["source_type"], "system");
+        assert!(segments[2].get("source_type").is_none(), "unknown provenance stays absent");
+        assert_eq!(segments[1]["speaker"], "Speaker 1");
+    }
+
+    #[tokio::test]
+    async fn rerun_keeps_named_voices_drops_generated_merges_and_leaves_no_dangling_slots() {
+        use crate::database::repositories::person::PeopleRepository;
+        use crate::database::repositories::voices::{self, test_support::*};
+        let pool = migrated_pool().await;
+        add_meeting(&pool, "m1").await;
+        add_line(&pool, "m1", "a", "You", Some("mic")).await;
+        add_line(&pool, "m1", "b", "Speaker 2", Some("system")).await;
+        add_line(&pool, "m1", "c", "Speaker 4", Some("system")).await;
+        add_line(&pool, "m1", "d", "Speaker 5", Some("system")).await;
+        PeopleRepository::rename_meeting_speaker(&pool, "m1", "Speaker 5", "Alice").await.unwrap();
+        // A merge between generated voices, which a rerun cannot carry over.
+        PeopleRepository::rename_meeting_speaker(&pool, "m1", "Speaker 4", "Speaker 2").await.unwrap();
+        assert_eq!(speaker(&pool, "c").await.as_deref(), Some("Speaker 2"));
+        let alice: Option<String> = sqlx::query_scalar("SELECT person_id FROM meeting_voices WHERE label = 'Alice'").fetch_one(&pool).await.unwrap();
+        assert!(alice.is_some());
+
+        // New clusters: the typed name is carried to cluster 3, the old numbers mean something else.
+        persist_speaker_labels(
+            &pool,
+            "m1",
+            vec![
+                ("a".into(), Some("You".into())),
+                ("b".into(), Some("Speaker 1".into())),
+                ("c".into(), Some("Speaker 2".into())),
+                ("d".into(), Some("Alice".into())),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(speaker(&pool, "c").await.as_deref(), Some("Speaker 2"), "the generated merge is gone");
+        assert_eq!(speaker(&pool, "b").await.as_deref(), Some("Speaker 1"));
+        let kept: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT label, person_id, merged_into_id FROM meeting_voices ORDER BY label",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(), ["Alice", "Speaker 1", "Speaker 2", "You"]);
+        assert_eq!(kept[0].1, alice, "the voice kept its contact");
+        assert!(kept.iter().all(|v| v.2.is_none()));
+        assert!(voices::recent_merges(&pool, "m1").await.unwrap().is_empty());
+        let sources: Vec<(String, Option<String>)> = sqlx::query_as("SELECT label, source_type FROM meeting_voices ORDER BY label").fetch_all(&pool).await.unwrap();
+        assert_eq!(sources[3], ("You".to_string(), Some("mic".to_string())));
+        assert_cache_consistent(&pool).await;
     }
 
     fn seg(start: f32, end: f32, speaker: usize) -> DiarizationSegment {

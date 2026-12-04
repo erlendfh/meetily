@@ -43,6 +43,39 @@ numbered by the live session or an earlier run and would collide with this
 run's numbering (`survives_without_overlap`,
 `no_overlap_clears_generated_speaker_numbers_but_keeps_you_and_guest`).
 
+Each line's speaker is a list of voices (`transcript_voices` slots pointing at
+`meeting_voices` rows; see [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md)), and
+`transcripts.speaker` is the cached label. A rerun
+(`persist_speaker_labels`) replaces the slots and the voices they used. A voice
+linked to a contact keeps its row, so a name carried forward by
+`match_manual_names` lands on the same voice; unlinked voices and voices merged
+away are deleted, and a voice nothing uses any more is dropped unless a contact
+owns it. A merge between generated voices (`Speaker 2` into `Speaker 4`) is
+lost, because the numbers no longer mean the same thing, and its undo goes with
+it. Carrying such merges over is deferred (erlendfh/meetily#5). Only effective
+person-linked voices are kept, so a contact merged into an unnamed speaker is
+dropped from that meeting by a rerun: its link was on a merged-away voice, which
+the rerun deletes.
+
+**Merging and renaming.** "Merge into ..." on a voice sets that voice's
+`merged_into_id`; moving one line sets `assigned_voice_id` on that slot. Both
+show an Undo toast, and "Recent merges" on the meeting page lists user merges
+that still have lines (`list_recent_voice_merges`). Undo clears the pointer and
+recomputes only the affected lines, so text, timestamps, row ids and
+`source_type` never change. A line saved as `Speaker 3 + You` that a merge or
+undo touches is recomputed as `You + Speaker 3`; untouched lines keep their
+text. Renaming a contact updates the label of each linked voice; if the new
+name is already another voice in that meeting, the renamed voice is merged into
+it (`merge_kind = 'contact'`, not undoable from the meeting). Merges made
+during a live call are replayed at save, so they can be undone afterwards. The
+live edits carry an ordered operation log (`operations`) next to the flattened
+aliases, so a merge into a voice that was renamed later undoes the right voice;
+edits saved by an older build fall back to the aliases. Identity linking
+(contacts for named voices) runs after the replay, so a name renamed during the
+call never becomes a contact. `transcripts.json` keeps each line's
+`source_type` when it is rewritten after a speaker edit.
+Renames, removing a name and contact merges have no undo.
+
 With Pyannote and a manual total `k >= 2`, the microphone is diarized uncapped
 (the threshold decides how many people share it) and the system track gets
 `max(k - mic_voices, 1)` speakers. The total is therefore a hint, not an exact
@@ -192,7 +225,9 @@ the same live matcher as system turns, so an in-room colleague gets their own
   so an in-room colleague's name survives only where the new mic segment
   overlaps their old named row by more than 50 ms. The whole old label is
   copied (e.g. "Alice + Speaker 3"), not just the name. Identify Speakers does
-  not run automatically afterwards.
+  not run automatically afterwards. The old lines' voice slots are deleted with
+  them and the new labels get new voices; contact-linked voices keep their
+  contact, and merges between generated voices are not carried over.
 - `transcripts.json` written by retranscription and by Identify Speakers
   (`audio::common::write_transcripts_json`) carries `speaker` only, not
   `source_type`. The live meeting folder's `transcripts.json` carries both.
@@ -226,6 +261,9 @@ diarization` from `frontend/src-tauri`):
   `seeded_anchor_moves_to_first_mic_speaker_when_it_is_new`,
   `later_mic_turns_never_move_a_confirmed_anchor`,
   `first_mic_speaker_becomes_anchor_without_voiceprint`.
+- Voice tables (merge, undo, reassignment, rerun, retranscription, replay of
+  live edits): see the test list in [DEVELOPMENT_MAP.md](DEVELOPMENT_MAP.md),
+  e.g. `rerun_keeps_named_voices_drops_generated_merges_and_leaves_no_dangling_slots`.
 - `voice_profiles.rs`: `a_voice_is_learned_from_the_track_it_was_named_on`,
   `only_voices_on_the_same_track_spoil_a_clear_turn`.
 - `source_tracks.rs`: `single_mic_voice_is_you_and_enrolls`,

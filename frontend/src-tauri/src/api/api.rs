@@ -229,6 +229,43 @@ pub struct TranscriptSegment {
     /// transcripts that predate the field; stored as NULL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_type: Option<String>,
+    /// The live sequence id of the line. Speaker `turns` name lines by it, since
+    /// row ids do not exist until the save. Absent on callers that send no edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_id: Option<i64>,
+}
+
+/// Speaker edits made during a call, replayed by the save over the lines'
+/// native labels so they stay undoable afterwards. Both lists are optional on
+/// the wire: an older caller sends baked labels and no edits.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpeakerEdits {
+    /// Whole-meeting renames and merges, already flattened (no chains), in the
+    /// order they were made.
+    #[serde(default)]
+    pub aliases: Vec<SpeakerAlias>,
+    /// The same renames and merges as the user made them, unflattened and in
+    /// order. A flattened alias cannot tell which voice a merge went into when
+    /// the target was renamed afterwards, so the replay prefers this log and
+    /// falls back to `aliases` when it is absent (edits saved by an older build).
+    #[serde(default)]
+    pub operations: Option<Vec<SpeakerAlias>>,
+    /// Single-line reassignments, by the line's `sequence_id`.
+    #[serde(default)]
+    pub turns: Vec<SpeakerTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerAlias {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerTurn {
+    pub sequence_id: i64,
+    /// The label the line shows after the edit; empty clears it.
+    pub speaker: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1198,6 +1235,7 @@ pub async fn api_save_transcript<R: Runtime>(
     folder_path: Option<String>,
     recording_started_at: Option<String>,
     auth_token: Option<String>,
+    speaker_edits: Option<SpeakerEdits>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "api_save_transcript called for meeting: {}, transcripts: {}, folder_path: {:?}, auth_token: {}",
@@ -1257,12 +1295,13 @@ pub async fn api_save_transcript<R: Runtime>(
     let recording_started_at = metadata_recording_start.or(supplied_recording_start);
 
     // Now, call the repository with the correctly typed data.
-    match TranscriptsRepository::save_transcript(
+    match TranscriptsRepository::save_transcript_with_edits(
         pool,
         &meeting_title,
         &transcripts_to_save,
         folder_path,
         recording_started_at,
+        &speaker_edits.unwrap_or_default(),
     )
     .await
     {

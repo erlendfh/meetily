@@ -223,6 +223,9 @@ track-aware paths outside diarization: retranscription stores each segment's
 capture track and keeps manual names on their track, and "Learn voice" embeds the
 track (`mic.mp4`/`system.mp4`) the person was named on. Rows that no cluster
 overlaps keep `You`/`Guest` but lose a stale `Speaker N`.
+A rerun rebuilds the meeting's voices (`persist_speaker_labels`): person-linked
+voices keep their row and contact, unlinked and merged-away voices are replaced.
+See [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md).
 
 Frontend post-call sequencing lives in
 `frontend/src/components/MeetingDetails/PostCallProcessingWorker.tsx`, owned above
@@ -247,6 +250,50 @@ saves the **post-call** default; it must not replace the live Parakeet selection
   Speaker edits preserve transcript rows, text, timestamps, and source provenance.
   Coverage: `combined-speakers`, `combined-speaker-edit`, `live-speaker-edits`, and
   the native person-repository regressions.
+- Speakers are rows. `database/repositories/voices.rs` owns `meeting_voices` and
+  `transcript_voices`: a merge sets `merged_into_id` on a voice, a single-line
+  move sets `assigned_voice_id` on a slot, and undo clears the pointer.
+  `transcripts.speaker` stays as a cache of the resolved label, rewritten in the
+  same transaction for the affected lines only. Tables, resolution rule and the
+  no-cascade rule: [DATABASE_SCHEMA.md](DATABASE_SCHEMA.md); design and
+  deviations: [the spec](superpowers/specs/2026-12-03-undo-merge-voices-design.md).
+  Every writer of `transcripts.speaker` (save, retranscription, rerun, rename,
+  reassign, relabel, contact merge, person delete) goes through `voices.rs`;
+  a new writer must too, or merge and undo silently skip its lines.
+  - IPC (`diarization/mod.rs`, registered in `lib.rs`): `rename_meeting_speaker`
+    and `reassign_transcript_speaker` now return `mergedVoiceId` or
+    `transcriptId` + `slot` when the change is undoable;
+    `undo_voice_merge(meetingId, voiceId)`,
+    `undo_transcript_reassignment(meetingId, transcriptId, slot)` and
+    `list_recent_voice_merges(meetingId)` (user merges with lines, newest
+    first; contact merges are never listed). All of them re-mirror
+    `transcripts.json`.
+  - Live merges: during a call they stay in localStorage
+    (`live-speaker-edits.ts`). At Stop and in recovery, `saveWithSpeakerEdits`
+    sends the lines' native labels (`native_speaker`, with `sequence_id` on each
+    segment) plus `speakerEdits` `{aliases, turns}` to `api_save_transcript`;
+    `replay_speaker_edits` in `transcript.rs` replays them after the voices are
+    built, so they become undoable merges and reassignments. The edits are
+    cleared only after the save succeeds.
+  - Undo UI: `src/lib/speaker-undo.ts` (invoke wrappers and the toast action),
+    `components/people/RecentMerges.tsx` (list on the meeting page) and the
+    toast wiring in `meeting-details/page-content.tsx` and
+    `SpeakerIdentityDialog.tsx`.
+  - Tests. Native, from `frontend/src-tauri`: `cargo test -p meetily --lib
+    voices`, and the same with `person`, `transcript`, `database::manager`,
+    `retranscription` and `diarization` as filters (merge/undo/cycles, cache
+    rules, writer coverage, replay equals the live labels, backfill from a
+    0.2.6-shaped database, no orphans with foreign keys off). Frontend, each in
+    its own Bun process like the rest: `tests/diarization/undo-toast.test.tsx`,
+    `tests/diarization/recent-merges.test.tsx`,
+    `tests/lib/save-speaker-edits.test.ts` and the existing
+    `tests/lib/live-speaker-edits.test.ts`.
+  - Limits: undo covers whole-meeting voice merges and single-line moves, not
+    renames, name removal or contact merges. A diarization rerun or
+    retranscription drops merges between generated voices. `person.rs` readers
+    (`global_search`, `list_people`, `get_profile`, `load_person_context`,
+    `person_groups`) still read the `person_speakers` view; move them before
+    dropping it (phase 3).
 - The meeting header gets line counts for every distinct saved label from
   `api_get_meeting_metadata`, independently of transcript pagination. On first
   open and post-call refresh, `meetingSpeakerRoster` splits those labels into
@@ -477,8 +524,10 @@ not mean these model tests ran. Use nonprivate fixtures and report synthetic
 throughput separately from real-call accuracy and concurrent-ASR performance.
 
 Do not run Next builds concurrently with native commands embedding `frontend/out`
-or with standalone TypeScript checking. When using pnpm in this environment,
-`PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE=false` avoids the known store-layout issue.
+or with standalone TypeScript checking. Run pnpm locally without
+`PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE=false`: with an existing `node_modules`
+it makes pnpm try to purge and reinstall modules, which aborts in a non-interactive
+shell. CI (`.github/workflows/pr-checks.yml`) still sets it on fresh checkouts.
 
 | Note | Purpose |
 | --- | --- |

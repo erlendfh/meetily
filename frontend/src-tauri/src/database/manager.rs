@@ -8,6 +8,8 @@ use std::path::Path;
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 const PEOPLE_MIGRATION_VERSION: i64 = 20260811000000;
+#[cfg(test)]
+const VOICES_MIGRATION_VERSION: i64 = 20261204000000;
 const PEOPLE_MIGRATION_LF_CHECKSUM: &str =
     "3722B8A73598E02E31D989430BF2E756539BA575BC4C4A7D981BEE4FB218E549AB36C93071EAA73C006E14CF6CF58B1B";
 const PEOPLE_MIGRATION_CRLF_CHECKSUM: &str =
@@ -375,37 +377,202 @@ impl DatabaseManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::borrow::Cow;
 
-    #[tokio::test]
-    async fn repairs_known_people_migration_line_ending_checksum() {
+    const CRLF_CHECKSUM_SQL: &str = "UPDATE _sqlx_migrations SET checksum = X'75A90F5D84A2D6E6FE0AF8ABC583FEE66A10816AA39916AE2CB73AA728BD5F9FAB199C62CFEDD1F5D1083D795BD09B57' WHERE version = ?";
+
+    /// A database as 0.2.6 left it: every migration before the voice tables,
+    /// so `person_speakers` is still the original table the repair inspects.
+    async fn pool_before_voices() -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = X'75A90F5D84A2D6E6FE0AF8ABC583FEE66A10816AA39916AE2CB73AA728BD5F9FAB199C62CFEDD1F5D1083D795BD09B57' WHERE version = ?",
-        )
-        .bind(PEOPLE_MIGRATION_VERSION)
-        .execute(&pool)
-        .await
-        .unwrap();
+        let before: Vec<_> = MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < VOICES_MIGRATION_VERSION)
+            .cloned()
+            .collect();
+        Migrator { migrations: Cow::Owned(before), ..Migrator::DEFAULT }
+            .run(&pool)
+            .await
+            .unwrap();
+        pool
+    }
 
-        DatabaseManager::run_migrations(&pool).await.unwrap();
+    async fn stored_checksum(pool: &SqlitePool) -> String {
+        sqlx::query_scalar("SELECT upper(hex(checksum)) FROM _sqlx_migrations WHERE version = ?")
+            .bind(PEOPLE_MIGRATION_VERSION)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
 
-        let stored_checksum: String = sqlx::query_scalar(
-            "SELECT upper(hex(checksum)) FROM _sqlx_migrations WHERE version = ?",
-        )
-        .bind(PEOPLE_MIGRATION_VERSION)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let expected_checksum = MIGRATOR
+    fn current_checksum() -> String {
+        MIGRATOR
             .iter()
             .find(|migration| migration.version == PEOPLE_MIGRATION_VERSION)
             .unwrap()
             .checksum
             .iter()
             .map(|byte| format!("{byte:02X}"))
-            .collect::<String>();
-        assert_eq!(stored_checksum, expected_checksum);
+            .collect::<String>()
+    }
+
+    #[tokio::test]
+    async fn repairs_known_people_migration_line_ending_checksum() {
+        let pool = pool_before_voices().await;
+        sqlx::query(CRLF_CHECKSUM_SQL).bind(PEOPLE_MIGRATION_VERSION).execute(&pool).await.unwrap();
+
+        DatabaseManager::run_migrations(&pool).await.unwrap();
+
+        assert_eq!(stored_checksum(&pool).await, current_checksum());
+    }
+
+    #[tokio::test]
+    async fn crlf_checksum_database_repairs_and_migrates_to_head_with_links_intact() {
+        let pool = pool_before_voices().await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m1', 'T', 'now', 'now'); \
+             INSERT INTO people (id, display_name, normalized_name, created_at, updated_at) VALUES \
+                 ('p-alice', 'Alice', 'alice', 'now', 'now'); \
+             INSERT INTO person_speakers VALUES ('p-alice', 'm1', 'Alice'); \
+             INSERT INTO transcripts (id, meeting_id, transcript, timestamp, speaker) VALUES \
+                 ('t1', 'm1', 'hi', 'now', 'Alice');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(CRLF_CHECKSUM_SQL).bind(PEOPLE_MIGRATION_VERSION).execute(&pool).await.unwrap();
+
+        DatabaseManager::run_migrations(&pool).await.unwrap();
+
+        assert_eq!(stored_checksum(&pool).await, current_checksum());
+        let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ? AND success = 1")
+            .bind(VOICES_MIGRATION_VERSION)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(applied, 1);
+        let links: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT person_id, meeting_id, speaker_label FROM person_speakers").fetch_all(&pool).await.unwrap();
+        assert_eq!(links, vec![("p-alice".into(), "m1".into(), "Alice".into())]);
+        let slots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transcript_voices WHERE transcript_id = 't1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(slots, 1);
+
+        // The next startup sees the LF checksum, so the repair (which would
+        // refuse a view) is never reached.
+        DatabaseManager::run_migrations(&pool).await.unwrap();
+        assert_eq!(stored_checksum(&pool).await, current_checksum());
+    }
+
+    #[tokio::test]
+    async fn voices_migration_backfills_voices_slots_and_tracks() {
+        let pool = pool_before_voices().await;
+        sqlx::raw_sql(
+            "INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m1', 'T', 'now', 'now'), ('m2', 'T', 'now', 'now'); \
+             INSERT INTO people (id, display_name, normalized_name, created_at, updated_at) VALUES \
+                 ('p-alice', 'Alice', 'alice', 'now', 'now'), ('p-bob', 'Bob', 'bob', 'now', 'now'); \
+             INSERT INTO person_speakers VALUES ('p-alice', 'm1', 'Alice'), ('p-bob', 'm1', 'Bob'); \
+             INSERT INTO transcripts (id, meeting_id, transcript, timestamp, speaker, source_type) VALUES \
+                 ('t1', 'm1', 'a', 'now', 'You', 'mic'), \
+                 ('t2', 'm1', 'b', 'now', 'Speaker 3', 'system'), \
+                 ('t3', 'm1', 'c', 'now', 'Speaker 3 + You', 'mic'), \
+                 ('t4', 'm1', 'd', 'now', 'Alice', 'system'), \
+                 ('t5', 'm1', 'e', 'now', 'Alice', 'mic'), \
+                 ('t6', 'm1', 'f', 'now', NULL, NULL), \
+                 ('t7', 'm1', 'g', 'now', 'A + B + C + D', NULL), \
+                 ('t8', 'm2', 'h', 'now', 'Speaker 3', 'system'), \
+                 ('t9', 'm2', 'i', 'now', '', NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, speaker FROM transcripts ORDER BY id").fetch_all(&pool).await.unwrap();
+
+        MIGRATOR.run(&pool).await.unwrap();
+
+        let voices: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT meeting_id, label, person_id, source_type FROM meeting_voices ORDER BY meeting_id, label",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let voice = |meeting: &str, label: &str, person: Option<&str>, source: Option<&str>| {
+            (meeting.to_string(), label.to_string(), person.map(str::to_string), source.map(str::to_string))
+        };
+        assert_eq!(
+            voices,
+            vec![
+                voice("m1", "A", None, None),
+                voice("m1", "Alice", Some("p-alice"), None), // heard on both tracks
+                voice("m1", "B", None, None),
+                voice("m1", "Bob", Some("p-bob"), None), // named, no lines
+                voice("m1", "C", None, None),
+                voice("m1", "D", None, None),
+                voice("m1", "Speaker 3", None, None), // system and mic
+                voice("m1", "You", None, Some("mic")),
+                voice("m2", "Speaker 3", None, Some("system")),
+            ]
+        );
+        // Positions keep the legacy order; the speaker text itself is untouched.
+        let t3: Vec<String> = sqlx::query_scalar(
+            "SELECT v.label FROM transcript_voices tv JOIN meeting_voices v ON v.id = tv.detected_voice_id \
+             WHERE tv.transcript_id = 't3' ORDER BY tv.slot",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(t3, ["Speaker 3", "You"]);
+        let t7: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transcript_voices WHERE transcript_id = 't7'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(t7, 4);
+        let unlabeled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transcript_voices WHERE transcript_id IN ('t6', 't9')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(unlabeled, 0);
+        let after: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, speaker FROM transcripts ORDER BY id").fetch_all(&pool).await.unwrap();
+        assert_eq!(after, before);
+        let view: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT person_id, meeting_id, speaker_label FROM person_speakers ORDER BY person_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            view,
+            vec![
+                ("p-alice".to_string(), "m1".to_string(), "Alice".to_string()),
+                ("p-bob".to_string(), "m1".to_string(), "Bob".to_string()),
+            ]
+        );
+        let old_indexes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'idx_person_speakers%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(old_indexes, 0);
+    }
+
+    #[tokio::test]
+    async fn view_hides_merged_away_voices() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO people (id, display_name, normalized_name, created_at, updated_at) VALUES \
+                 ('p1', 'Alice', 'alice', 'now', 'now'), ('p2', 'Bob', 'bob', 'now', 'now'); \
+             INSERT INTO meeting_voices (id, meeting_id, label, person_id, merged_into_id, created_at) VALUES \
+                 ('v1', 'm1', 'Alice', 'p1', 'v2', 'now'), ('v2', 'm1', 'Bob', 'p2', NULL, 'now');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let visible: Vec<String> = sqlx::query_scalar("SELECT speaker_label FROM person_speakers").fetch_all(&pool).await.unwrap();
+        assert_eq!(visible, ["Bob"]);
     }
 
     #[tokio::test]
@@ -426,8 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_known_checksum_when_people_schema_differs() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
+        let pool = pool_before_voices().await;
         sqlx::query("DROP INDEX idx_people_display_name")
             .execute(&pool)
             .await
@@ -436,13 +602,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = X'75A90F5D84A2D6E6FE0AF8ABC583FEE66A10816AA39916AE2CB73AA728BD5F9FAB199C62CFEDD1F5D1083D795BD09B57' WHERE version = ?",
-        )
-        .bind(PEOPLE_MIGRATION_VERSION)
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query(CRLF_CHECKSUM_SQL).bind(PEOPLE_MIGRATION_VERSION).execute(&pool).await.unwrap();
 
         let error = DatabaseManager::run_migrations(&pool).await.unwrap_err();
         assert!(error.to_string().contains("schema differs"));
@@ -450,19 +610,12 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_known_checksum_when_people_has_unexpected_columns() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
+        let pool = pool_before_voices().await;
         sqlx::query("ALTER TABLE people ADD COLUMN nickname TEXT")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = X'75A90F5D84A2D6E6FE0AF8ABC583FEE66A10816AA39916AE2CB73AA728BD5F9FAB199C62CFEDD1F5D1083D795BD09B57' WHERE version = ?",
-        )
-        .bind(PEOPLE_MIGRATION_VERSION)
-        .execute(&pool)
-        .await
-        .unwrap();
+        sqlx::query(CRLF_CHECKSUM_SQL).bind(PEOPLE_MIGRATION_VERSION).execute(&pool).await.unwrap();
 
         let error = DatabaseManager::run_migrations(&pool).await.unwrap_err();
         assert!(error.to_string().contains("schema differs"));

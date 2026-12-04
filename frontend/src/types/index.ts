@@ -18,6 +18,7 @@ export interface Transcript {
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
   speaker?: string;           // Speaker label: "You" (mic) or "Guest" (system audio)
+  native_speaker?: string;    // Label as captured, before live renames/merges/reassignments; sent to the save with the edits
   source_type?: 'mic' | 'system'; // Capture device; unlike `speaker`, never changed by diarization
 }
 

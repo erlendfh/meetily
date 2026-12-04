@@ -487,6 +487,14 @@ people(id, display_name, normalized_name, notes, created_at, updated_at,
 person_speakers(person_id, meeting_id, speaker_label)
 ```
 
+`20261204000000_meeting_voices.sql` later replaced the `person_speakers` table
+with `meeting_voices` (one row per voice per meeting, optionally linked to a
+person) and `transcript_voices` (the voices behind each line), and left
+`person_speakers` as a read-only view of linked, unmerged voices.
+`transcripts.speaker` is now a cache of the resolved label. Merges and
+single-line reassignments are pointers that can be undone. See
+[docs/DATABASE_SCHEMA.md](docs/DATABASE_SCHEMA.md).
+
 Migration files are immutable byte-for-byte after release. SQLx hashes the raw
 SQL, including line endings. Historical migrations through 2025 intentionally
 retain their platform checkout behavior because Windows and macOS releases
@@ -498,21 +506,21 @@ may repair only those two known hashes, and only after verifying the exact
 people table/index definitions; never generalize that exception to arbitrary
 migration mismatches.
 
-Identity is explicit through `person_speakers`; never infer one person from
+Identity is explicit through `meeting_voices.person_id`; never infer one person from
 `Speaker N`, capture-source placeholders (`mic`, `system`, etc.), `Guest`, `You`,
 or combined overlap labels. Existing custom labels are backfilled and exact
 normalized names auto-link across meetings. A meeting-local rename must split a
 shared profile when the new name is not already a known person; it must not
-silently rename that person in every other meeting. Removing a name deletes the
-mapping and restores the lowest available `Speaker N` label. Blank Save and the
+silently rename that person in every other meeting. Removing a name unlinks the
+voice and restores the lowest available `Speaker N` label. Blank Save and the
 explicit **Remove name** action share this operation.
 
-Retranscription (`audio/retranscription.rs`) deletes and re-inserts the
-meeting's transcript rows but leaves its person mappings in place, so a meeting
-can keep mappings for labels no line carries any more; the next Identify
-Speakers run uses them as names to match. Meeting deletion deletes the meeting's
-mappings explicitly, since SQLite foreign-key enforcement differs across legacy
-databases. Neither path deletes people: a contact stays after its last meeting
+Retranscription replaces transcript rows, so it also deletes their
+`transcript_voices` and prunes voices no line or person uses, in the same
+transaction; person-linked voices keep their contact. Meeting deletion removes
+`transcript_voices` and `meeting_voices` explicitly even if SQLite foreign-key
+enforcement differs across legacy databases; nothing relies on `ON DELETE
+CASCADE`. Neither path deletes people: a contact stays after its last meeting
 is gone.
 
 Person Q&A is loaded in Rust by `ask_person`; React never supplies its own

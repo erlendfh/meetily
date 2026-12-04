@@ -296,6 +296,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             audio_end_time: update.audio_end_time,
             duration: update.duration,
             speaker: effectiveSpeaker,
+            native_speaker: rawSpeaker,
             source_type: transcriptSourceType(update),
           };
 
@@ -367,6 +368,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             audio_end_time: segment.audio_end_time,
             duration: segment.duration,
             speaker: editedSpeaker(activeSpeakerMeeting(), segment.sequence_id, segment.speaker ?? undefined),
+            native_speaker: segment.speaker ?? undefined,
             // The recording saver keeps the capture device; this state is what Stop saves.
             source_type: transcriptSourceType(segment),
           }));
@@ -414,6 +416,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       audio_end_time: update.audio_end_time,
       duration: update.duration,
       speaker: effectiveSpeaker,
+      native_speaker: rawSpeaker,
       source_type: transcriptSourceType(update),
     };
 

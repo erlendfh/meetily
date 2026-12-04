@@ -8,6 +8,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use super::person::{is_person_name, normalize_person_name};
+use super::voices::{live_person_voices_cte, LiveScope};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,10 +140,13 @@ async fn resolve_owner(
         return Ok(None);
     };
     let normalized = normalize_person_name(owner);
-    let in_meeting: Option<String> = sqlx::query_scalar(
-        "SELECT ps.person_id FROM person_speakers ps \
-         WHERE ps.meeting_id = ? AND lower(trim(ps.speaker_label)) = ? LIMIT 1",
-    )
+    // Only a voice that still has lines counts as having spoken in the meeting.
+    let in_meeting: Option<String> = sqlx::query_scalar(&format!(
+        "{} SELECT lv.person_id FROM live_person_voices lv \
+         WHERE lv.meeting_id = ? AND lower(trim(lv.label)) = ? LIMIT 1",
+        live_person_voices_cte(LiveScope::Meeting)
+    ))
+    .bind(meeting_id)
     .bind(meeting_id)
     .bind(&normalized)
     .fetch_optional(&mut **tx)
@@ -541,20 +545,17 @@ mod tests {
     use super::*;
 
     async fn test_pool() -> SqlitePool {
-        let pool = SqlitePool::connect(":memory:").await.unwrap();
+        let pool = crate::database::repositories::voices::test_support::migrated_pool().await;
         sqlx::raw_sql(
-            "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, \
-                 group_id TEXT, action_items_source TEXT); \
-             CREATE TABLE people (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, normalized_name TEXT NOT NULL); \
-             CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker_label TEXT NOT NULL); \
-             CREATE TABLE action_items (id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, text TEXT NOT NULL, \
-                 owner_label TEXT, person_id TEXT, due_text TEXT, done INTEGER NOT NULL DEFAULT 0, done_at TEXT, \
-                 source TEXT NOT NULL DEFAULT 'user', edited INTEGER NOT NULL DEFAULT 0, audio_time REAL, \
-                 transcript_id TEXT, position INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, \
-                 updated_at TEXT NOT NULL); \
-             INSERT INTO meetings (id, title, created_at) VALUES ('m1', 'Kickoff', '2026-09-01'); \
-             INSERT INTO people VALUES ('person-priya', 'Priya Shah', 'priya shah'); \
-             INSERT INTO person_speakers VALUES ('person-priya', 'm1', 'Priya Shah');",
+            "INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('m1', 'Kickoff', '2026-09-01', '2026-09-01'); \
+             INSERT INTO people (id, display_name, normalized_name, created_at, updated_at) \
+                 VALUES ('person-priya', 'Priya Shah', 'priya shah', 'now', 'now'); \
+             INSERT INTO meeting_voices (id, meeting_id, label, person_id, created_at) \
+                 VALUES ('voice-priya', 'm1', 'Priya Shah', 'person-priya', 'now'); \
+             INSERT INTO transcripts (id, meeting_id, transcript, timestamp, speaker) \
+                 VALUES ('line-priya', 'm1', 'words', 'now', 'Priya Shah'); \
+             INSERT INTO transcript_voices (transcript_id, slot, detected_voice_id) \
+                 VALUES ('line-priya', 0, 'voice-priya');",
         )
         .execute(&pool)
         .await
@@ -570,6 +571,25 @@ mod tests {
             audio_time: None,
             transcript_id: None,
         }
+    }
+
+    /// The in-meeting lookup alone: contact names are changed so the fallback
+    /// by exact contact name cannot find anyone.
+    #[tokio::test]
+    async fn owner_links_only_to_live_effective_person_voices() {
+        use crate::database::repositories::voices::test_support::{migrated_pool, people_scenario};
+        let pool = migrated_pool().await;
+        people_scenario(&pool).await;
+        sqlx::query("UPDATE people SET normalized_name = 'unlinkable ' || id").execute(&pool).await.unwrap();
+        let owners = ["Alice", "Bob", "Carol", "Dave", "Erin"];
+        let mut tx = pool.begin().await.unwrap();
+        let mut linked = Vec::new();
+        for owner in owners {
+            linked.push(resolve_owner(&mut tx, "m1", Some(owner)).await.unwrap());
+        }
+        // Carol's voice is merged into an unnamed one, Dave has no lines and
+        // Erin's only line moved to Alice: none of them spoke in the meeting.
+        assert_eq!(linked, [Some("p-alice".to_string()), Some("p-bob".to_string()), None, None, None]);
     }
 
     #[tokio::test]
