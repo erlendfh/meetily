@@ -194,9 +194,17 @@ struct RetranscriptionSource {
     speaker_hint: Option<&'static str>,
     positive_threshold: f32,
     negative_threshold: f32,
+    /// System track to cancel out of this source before transcription. Only the
+    /// microphone source gets one, and only when echo cancellation was on at
+    /// job start.
+    echo_reference: Option<PathBuf>,
 }
 
-fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<RetranscriptionSource> {
+fn find_retranscription_sources(
+    folder: &Path,
+    fallback: &Path,
+    echo_cancellation: bool,
+) -> Vec<RetranscriptionSource> {
     let mic_path = folder.join("mic.mp4");
     let system_path = folder.join("system.mp4");
     let mut sources = Vec::new();
@@ -208,6 +216,7 @@ fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<Retranscr
             speaker_hint: Some("You"),
             positive_threshold: 0.20,
             negative_threshold: 0.10,
+            echo_reference: echo_cancellation.then(|| system_path.clone()),
         });
         sources.push(RetranscriptionSource {
             path: system_path,
@@ -215,6 +224,7 @@ fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<Retranscr
             speaker_hint: Some("Guest"),
             positive_threshold: 0.50,
             negative_threshold: 0.35,
+            echo_reference: None,
         });
     }
     if sources.is_empty() {
@@ -224,6 +234,7 @@ fn find_retranscription_sources(folder: &Path, fallback: &Path) -> Vec<Retranscr
             speaker_hint: None,
             positive_threshold: 0.50,
             negative_threshold: 0.35,
+            echo_reference: None,
         });
     }
 
@@ -354,7 +365,11 @@ async fn run_retranscription<R: Runtime>(
 ) -> Result<RetranscriptionResult> {
     let folder_path = PathBuf::from(&meeting_folder_path);
     let audio_path = find_audio_file(&folder_path)?;
-    let sources = find_retranscription_sources(&folder_path, &audio_path);
+    // Read once: the setting may change while the job runs, and the metadata
+    // must describe the audio this job actually transcribed.
+    let echo_cancellation = crate::audio::echo_cancel::labs::enabled();
+    let sources = find_retranscription_sources(&folder_path, &audio_path, echo_cancellation);
+    let mic_echo_cancelled = sources.iter().any(|s| s.echo_reference.is_some());
 
     // Determine which provider to use (default to whisper)
     let use_parakeet = provider.as_deref() == Some("parakeet");
@@ -393,9 +408,30 @@ async fn run_retranscription<R: Runtime>(
             source.label, decoded.duration_seconds, decoded.sample_rate, decoded.channels
         );
 
-        let audio_samples = tokio::task::spawn_blocking(move || decoded.to_whisper_format())
+        let mut audio_samples = tokio::task::spawn_blocking(move || decoded.to_whisper_format())
             .await
             .map_err(|e| anyhow!("Resample task panicked: {}", e))?;
+
+        if let Some(reference_path) = source.echo_reference.clone() {
+            emit_progress(
+                &app,
+                &meeting_id,
+                "decoding",
+                (5.0 + (source_index as f32 / source_count as f32) * 20.0) as u32,
+                "Removing echo from microphone...",
+            );
+            // Both tracks are 16 kHz mono after to_whisper_format. A failure
+            // aborts the job: raw mic audio must not be transcribed as if it
+            // were cleaned.
+            let mic = std::mem::take(&mut audio_samples);
+            audio_samples = tokio::task::spawn_blocking(move || -> Result<Vec<f32>> {
+                let system = decode_audio_file(&reference_path)?.to_whisper_format();
+                crate::audio::echo_cancel::offline::cancel_echo_samples(&mic, &system, 16000)
+            })
+            .await
+            .map_err(|e| anyhow!("Echo cancellation task panicked: {}", e))?
+            .map_err(|e| anyhow!("Echo cancellation failed: {}", e))?;
+        }
         let app_for_vad = app.clone();
         let meeting_id_for_vad = meeting_id.clone();
         let source_label = source.label;
@@ -722,6 +758,7 @@ async fn run_retranscription<R: Runtime>(
         &meeting_id,
         duration_seconds,
         &audio_filename,
+        mic_echo_cancelled,
     ) {
         warn!("Failed to update metadata.json: {}", e);
     }
@@ -1010,6 +1047,7 @@ fn write_retranscription_metadata(
     meeting_id: &str,
     duration_seconds: f64,
     audio_filename: &str,
+    echo_cancellation: bool,
 ) -> Result<()> {
     let metadata_path = folder.join("metadata.json");
     let temp_path = folder.join(".metadata.json.tmp");
@@ -1025,6 +1063,7 @@ fn write_retranscription_metadata(
             obj.insert("status".to_string(), serde_json::json!("completed"));
             obj.insert("transcript_file".to_string(), serde_json::json!("transcripts.json"));
             obj.remove("detected_summary_language");
+            obj.insert("echo_cancellation".to_string(), serde_json::json!(echo_cancellation));
         }
         value
     } else {
@@ -1038,7 +1077,8 @@ fn write_retranscription_metadata(
             "audio_file": audio_filename,
             "transcript_file": "transcripts.json",
             "status": "completed",
-            "source": "retranscription"
+            "source": "retranscription",
+            "echo_cancellation": echo_cancellation
         })
     };
 
@@ -1176,7 +1216,7 @@ mod tests {
             "audio_file":"voice.m4a", "summary_language":"fr",
             "detected_summary_language":"en", "custom_field":"keep"
         })).unwrap()).unwrap();
-        write_retranscription_metadata(dir.path(), "ignored", 5.16, "voice.m4a").unwrap();
+        write_retranscription_metadata(dir.path(), "ignored", 5.16, "voice.m4a", false).unwrap();
         let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(result["duration_seconds"], 5.16);
         assert_eq!(result["meeting_id"], "original");
@@ -1310,7 +1350,7 @@ mod tests {
         std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
         std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
         let fallback = dir.path().join("audio.mp4");
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = find_retranscription_sources(dir.path(), &fallback, false);
 
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].speaker_hint, Some("You"));
@@ -1318,10 +1358,48 @@ mod tests {
     }
 
     #[test]
+    fn echo_reference_only_for_mic_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = dir.path().join("audio.mp4");
+        std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
+        std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
+
+        let on = find_retranscription_sources(dir.path(), &fallback, true);
+        assert_eq!(on[0].echo_reference, Some(dir.path().join("system.mp4")));
+        assert_eq!(on[1].echo_reference, None);
+
+        let off = find_retranscription_sources(dir.path(), &fallback, false);
+        assert!(off.iter().all(|s| s.echo_reference.is_none()));
+
+        let only_mic = tempfile::tempdir().unwrap();
+        std::fs::write(only_mic.path().join("mic.mp4"), b"mic").unwrap();
+        let mixed = find_retranscription_sources(only_mic.path(), &fallback, true);
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].echo_reference, None);
+    }
+
+    #[test]
+    fn retranscription_metadata_records_echo_flag() {
+        for flag in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("metadata.json");
+            std::fs::write(&path, br#"{"meeting_id":"m","custom_field":"keep","echo_cancellation":false}"#).unwrap();
+            write_retranscription_metadata(dir.path(), "x", 1.0, "a.mp4", flag).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(v["echo_cancellation"], flag);
+            assert_eq!(v["custom_field"], "keep");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        write_retranscription_metadata(dir.path(), "x", 1.0, "a.mp4", true).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("metadata.json")).unwrap()).unwrap();
+        assert_eq!(v["echo_cancellation"], true);
+    }
+
+    #[test]
     fn mixed_source_has_no_speaker_hint() {
         let dir = tempfile::tempdir().unwrap();
         let fallback = dir.path().join("audio.mp4");
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = find_retranscription_sources(dir.path(), &fallback, false);
 
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].speaker_hint, None);
@@ -1354,7 +1432,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
         std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
-        let sources = find_retranscription_sources(dir.path(), &dir.path().join("audio.mp4"));
+        let sources = find_retranscription_sources(dir.path(), &dir.path().join("audio.mp4"), false);
         let tracks: Vec<_> = sources.iter().map(|s| track_for_hint(s.speaker_hint)).collect();
         assert_eq!(tracks, vec![Some(SourceTrack::Mic), Some(SourceTrack::System)]);
     }
@@ -1430,7 +1508,7 @@ mod tests {
         std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
         std::fs::write(dir.path().join("system.mp4"), b"system").unwrap();
 
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = find_retranscription_sources(dir.path(), &fallback, false);
 
         assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].label, "microphone");
@@ -1445,7 +1523,7 @@ mod tests {
         let fallback = dir.path().join("audio.mp4");
         std::fs::write(&fallback, b"mixed").unwrap();
 
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = find_retranscription_sources(dir.path(), &fallback, false);
 
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].label, "mixed audio");
@@ -1459,7 +1537,7 @@ mod tests {
         std::fs::write(&fallback, b"mixed").unwrap();
         std::fs::write(dir.path().join("mic.mp4"), b"mic").unwrap();
 
-        let sources = find_retranscription_sources(dir.path(), &fallback);
+        let sources = find_retranscription_sources(dir.path(), &fallback, false);
 
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].label, "mixed audio");
