@@ -65,6 +65,9 @@ jobs:
           targets: aarch64-apple-darwin
           components: rustfmt
 
+      - name: Install meson (webrtc-audio-processing bundled build)
+        run: brew install meson
+
       - name: Cache Rust builds
         uses: swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
