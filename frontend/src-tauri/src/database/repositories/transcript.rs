@@ -1,8 +1,11 @@
-use crate::api::{TranscriptSearchResult, TranscriptSegment};
+use crate::api::{SpeakerEdits, TranscriptSearchResult, TranscriptSegment};
+use super::person::{ensure_label_identity, free_merged_away_label, is_person_name, speaker_components};
+use super::voices;
 use crate::diarization::source_tracks::SourceTrack;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use sqlx::{Connection, Error as SqlxError, SqlitePool};
-use tracing::{error, info};
+use sqlx::{Connection, Error as SqlxError, Sqlite, SqlitePool, Transaction};
+use std::collections::HashMap;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
@@ -18,7 +21,33 @@ impl TranscriptsRepository {
         folder_path: Option<String>,
         recording_started_at: Option<DateTime<Utc>>,
     ) -> Result<String, SqlxError> {
+        Self::save_transcript_with_edits(
+            pool,
+            meeting_title,
+            transcripts,
+            folder_path,
+            recording_started_at,
+            &SpeakerEdits::default(),
+        )
+        .await
+    }
+
+    /// Like `save_transcript`, for lines that carry their native speaker labels
+    /// plus the speaker edits made during the call. The edits are replayed in the
+    /// same transaction as voice merges, renames and slot reassignments, so they
+    /// can be undone afterwards. With no edits the labels are saved as given.
+    pub async fn save_transcript_with_edits(
+        pool: &SqlitePool,
+        meeting_title: &str,
+        transcripts: &[TranscriptSegment],
+        folder_path: Option<String>,
+        recording_started_at: Option<DateTime<Utc>>,
+        edits: &SpeakerEdits,
+    ) -> Result<String, SqlxError> {
         let meeting_id = format!("meeting-{}", Uuid::new_v4());
+        // Row ids exist only now, so turns find their lines through the
+        // sequence id each segment carries.
+        let mut lines_by_sequence: HashMap<i64, Vec<String>> = HashMap::new();
 
         let mut conn = pool.acquire().await?;
         let mut transaction = conn.begin().await?;
@@ -93,6 +122,19 @@ impl TranscriptsRepository {
                 transaction.rollback().await?;
                 return Err(e);
             }
+
+            if let Some(sequence) = segment.sequence_id {
+                lines_by_sequence.entry(sequence).or_default().push(transcript_id.clone());
+            }
+            // The label is stored as given (it is the cache); the voices
+            // behind it are what merge and undo later move.
+            voices::write_line_voices(
+                &mut transaction,
+                &meeting_id,
+                &transcript_id,
+                segment.speaker.as_deref(),
+            )
+            .await?;
         }
 
         info!(
@@ -101,6 +143,12 @@ impl TranscriptsRepository {
             meeting_id
         );
 
+        voices::finish_rebuild(&mut transaction, &meeting_id).await?;
+        // After finish_rebuild: it drops merges away from voices that have
+        // detected lines, which is exactly what every replayed merge is.
+        replay_speaker_edits(&mut transaction, &meeting_id, edits, &lines_by_sequence).await?;
+        // After the replay, so a name that was renamed during the call (a live
+        // "Alicia" renamed to "Alice") never becomes a contact of its own.
         crate::database::repositories::person::PeopleRepository::link_named_speakers(
             &mut transaction,
             &meeting_id,
@@ -307,29 +355,430 @@ fn matches_timestamp_shape(
         })
 }
 
+/// Applies the call's speaker edits over the native voices. Whole-meeting edits
+/// first, in the order they were made (the operation log when the save has one,
+/// else the flattened aliases): a name that is already a voice in the meeting is a
+/// reversible merge, anything else renames the voice (and links a contact when
+/// it is a person's name). Turns then move single lines. The cache is rebuilt
+/// only for lines the edits touched; other lines keep the label they were saved
+/// with. An edit that no longer fits the meeting is skipped, never fatal: the
+/// meeting must save.
+async fn replay_speaker_edits(
+    tx: &mut Transaction<'_, Sqlite>,
+    meeting_id: &str,
+    edits: &SpeakerEdits,
+    lines_by_sequence: &HashMap<i64, Vec<String>>,
+) -> Result<(), SqlxError> {
+    let mut touched: Vec<String> = Vec::new();
+    let steps = match &edits.operations {
+        Some(operations) if !operations.is_empty() => operations,
+        _ => &edits.aliases,
+    };
+    for alias in steps {
+        let (from, to) = (alias.from.trim(), alias.to.trim());
+        if from.is_empty() || to.is_empty() || from == to || from.contains(" + ") || to.contains(" + ") {
+            continue;
+        }
+        // A name with no lines in the meeting (renamed away again, or from
+        // another recording) has nothing to move.
+        let Some(source) = voices::voice_by_label(tx, meeting_id, from)
+            .await?
+            .filter(|voice| voice.merged_into_id.is_none())
+        else {
+            continue;
+        };
+        match replay_alias(tx, meeting_id, &source.id, to).await {
+            Ok(()) => touched.push(source.id),
+            Err(SqlxError::Protocol(reason)) => warn!("Skipped speaker edit {from} -> {to}: {reason}"),
+            Err(error) => return Err(error),
+        }
+    }
+    voices::recompute_through(tx, meeting_id, &touched).await?;
+
+    for turn in &edits.turns {
+        let Some(line_ids) = lines_by_sequence.get(&turn.sequence_id) else { continue };
+        for line_id in line_ids {
+            match replay_turn(tx, meeting_id, line_id, turn.speaker.trim()).await {
+                Ok(()) => {}
+                Err(SqlxError::Protocol(reason)) => {
+                    warn!("Skipped speaker edit for line {}: {reason}", turn.sequence_id)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn replay_alias(
+    tx: &mut Transaction<'_, Sqlite>,
+    meeting_id: &str,
+    source_id: &str,
+    to: &str,
+) -> Result<(), SqlxError> {
+    // A typed name never means a merged-away voice; free it first.
+    free_merged_away_label(tx, meeting_id, to).await?;
+    if let Some(target) = voices::voice_by_label(tx, meeting_id, to).await? {
+        let effective =
+            voices::merge_voice(tx, meeting_id, source_id, &target.id, voices::MERGE_KIND_VOICE).await?;
+        if is_person_name(&effective.label) {
+            ensure_label_identity(tx, meeting_id, &effective.label).await?;
+        }
+    } else {
+        // The old contact is untouched; it only loses this meeting's voice.
+        sqlx::query("UPDATE meeting_voices SET person_id = NULL, label = ? WHERE id = ?")
+            .bind(to)
+            .bind(source_id)
+            .execute(&mut **tx)
+            .await?;
+        if is_person_name(to) {
+            ensure_label_identity(tx, meeting_id, to).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Moves one line to `label` (empty clears it). When the line keeps its number
+/// of voices each changed slot is reassigned, which is undoable. A different
+/// shape (clearing, or a label with another number of parts) rewrites the
+/// line's slots instead, which has no undo.
+async fn replay_turn(
+    tx: &mut Transaction<'_, Sqlite>,
+    meeting_id: &str,
+    line_id: &str,
+    label: &str,
+) -> Result<(), SqlxError> {
+    if label.is_empty() {
+        voices::write_line_voices(tx, meeting_id, line_id, None).await?;
+        sqlx::query("UPDATE transcripts SET speaker = NULL WHERE id = ? AND meeting_id = ?")
+            .bind(line_id)
+            .bind(meeting_id)
+            .execute(&mut **tx)
+            .await?;
+        return Ok(());
+    }
+    let wanted = speaker_components(label);
+    let current = voices::slot_labels(tx, meeting_id, line_id).await?;
+    if current.is_empty() || current.len() != wanted.len() {
+        voices::write_line_voices(tx, meeting_id, line_id, Some(label)).await?;
+        for part in &wanted {
+            link_effective_person(tx, meeting_id, part).await?;
+        }
+        voices::recompute_cache(tx, meeting_id, Some(&[line_id.to_string()])).await?;
+        return Ok(());
+    }
+    for ((slot, shown), part) in current.iter().zip(&wanted) {
+        if shown == part {
+            continue;
+        }
+        let target = voices::ensure_voice(tx, meeting_id, part).await?;
+        voices::reassign_slot(tx, meeting_id, line_id, *slot, &target).await?;
+        link_effective_person(tx, meeting_id, part).await?;
+    }
+    Ok(())
+}
+
+async fn link_effective_person(
+    tx: &mut Transaction<'_, Sqlite>,
+    meeting_id: &str,
+    label: &str,
+) -> Result<(), SqlxError> {
+    let voice_id = voices::ensure_voice(tx, meeting_id, label).await?;
+    let effective = voices::effective_voice(tx, &voice_id).await?;
+    if is_person_name(&effective.label) {
+        ensure_label_identity(tx, meeting_id, &effective.label).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn save_links_live_named_speaker_for_enrollment() {
-        let pool = SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::raw_sql(
-            "CREATE TABLE meetings (id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT, folder_path TEXT, title_is_manual INTEGER); \
-             CREATE TABLE transcripts (id TEXT PRIMARY KEY, meeting_id TEXT, transcript TEXT, timestamp TEXT, audio_start_time REAL, audio_end_time REAL, duration REAL, speaker TEXT, source_type TEXT); \
-             CREATE TABLE people (id TEXT PRIMARY KEY, display_name TEXT NOT NULL, normalized_name TEXT NOT NULL UNIQUE, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); \
-             CREATE TABLE person_speakers (person_id TEXT NOT NULL, meeting_id TEXT NOT NULL, speaker_label TEXT NOT NULL, UNIQUE(meeting_id, speaker_label));"
-        ).execute(&pool).await.unwrap();
+        let pool = voices::test_support::migrated_pool().await;
         let make_turn = |speaker: &str| TranscriptSegment {
             id: "unused".into(), text: "Hello".into(), timestamp: "2026-09-27T00:00:00Z".into(),
             audio_start_time: Some(0.0), audio_end_time: Some(2.0), duration: Some(2.0),
             speaker: Some(speaker.into()), source_type: None,
+            sequence_id: None,
         };
         let meeting = TranscriptsRepository::save_transcript(&pool, "Test", &[make_turn("Alice"), make_turn("Speaker 2")], None, None)
             .await.unwrap();
         let linked: Vec<String> = sqlx::query_scalar("SELECT speaker_label FROM person_speakers WHERE meeting_id = ?")
-            .bind(meeting).fetch_all(&pool).await.unwrap();
+            .bind(&meeting).fetch_all(&pool).await.unwrap();
         assert_eq!(linked, vec!["Alice"]);
+        voices::test_support::assert_cache_consistent(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn save_writes_voices_in_label_order_with_their_track() {
+        let pool = voices::test_support::migrated_pool().await;
+        let turn = |speaker: &str, source: Option<&str>| TranscriptSegment {
+            id: "unused".into(), text: "Hello".into(), timestamp: "2026-09-27T00:00:00Z".into(),
+            audio_start_time: Some(0.0), audio_end_time: Some(2.0), duration: Some(2.0),
+            speaker: Some(speaker.into()), source_type: source.map(str::to_string),
+            sequence_id: None,
+        };
+        let meeting = TranscriptsRepository::save_transcript(
+            &pool,
+            "Test",
+            &[turn("Speaker 3 + You", Some("mic")), turn("You", Some("mic")), turn("Speaker 3", Some("system"))],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let first: Vec<String> = sqlx::query_scalar(
+            "SELECT v.label FROM transcript_voices tv JOIN meeting_voices v ON v.id = tv.detected_voice_id \
+             JOIN transcripts t ON t.id = tv.transcript_id WHERE t.meeting_id = ? \
+             ORDER BY t.rowid, tv.slot LIMIT 2",
+        )
+        .bind(&meeting)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(first, ["Speaker 3", "You"]);
+        let tracks: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT label, source_type FROM meeting_voices WHERE meeting_id = ? ORDER BY label")
+                .bind(&meeting)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        // Speaker 3 was heard on both tracks, so it has none.
+        assert_eq!(tracks, [("Speaker 3".to_string(), None), ("You".to_string(), Some("mic".to_string()))]);
+        let stored: Vec<String> = sqlx::query_scalar("SELECT speaker FROM transcripts WHERE meeting_id = ? ORDER BY rowid")
+            .bind(&meeting)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored[0], "Speaker 3 + You", "the saved label is not rewritten");
+    }
+
+    // Replay tests. Expected labels are what `editedSpeaker` (TypeScript,
+    // src/lib/live-speaker-edits.ts) shows for the same native labels and edits;
+    // they are hard-coded here, computed by hand from that logic.
+    fn live_line(sequence: i64, speaker: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            id: "unused".into(), text: format!("line {sequence}"), timestamp: "2026-09-27T00:00:00Z".into(),
+            audio_start_time: Some(sequence as f64), audio_end_time: Some(sequence as f64 + 1.0), duration: Some(1.0),
+            speaker: Some(speaker.into()), source_type: None, sequence_id: Some(sequence),
+        }
+    }
+
+    fn alias(from: &str, to: &str) -> crate::api::SpeakerAlias {
+        crate::api::SpeakerAlias { from: from.into(), to: to.into() }
+    }
+
+    fn turn(sequence_id: i64, speaker: &str) -> crate::api::SpeakerTurn {
+        crate::api::SpeakerTurn { sequence_id, speaker: speaker.into() }
+    }
+
+    async fn saved(pool: &SqlitePool, lines: &[TranscriptSegment], edits: &SpeakerEdits) -> String {
+        TranscriptsRepository::save_transcript_with_edits(pool, "Live", lines, None, None, edits)
+            .await
+            .unwrap()
+    }
+
+    async fn shown(pool: &SqlitePool, meeting: &str) -> Vec<Option<String>> {
+        sqlx::query_scalar("SELECT speaker FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time")
+            .bind(meeting)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    fn some(labels: &[&str]) -> Vec<Option<String>> {
+        labels.iter().map(|label| Some(label.to_string())).collect()
+    }
+
+    async fn line_id(pool: &SqlitePool, meeting: &str, sequence: i64) -> String {
+        sqlx::query_scalar("SELECT id FROM transcripts WHERE meeting_id = ? AND audio_start_time = ?")
+            .bind(meeting)
+            .bind(sequence as f64)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replayed_rename_merge_and_turn_match_the_live_labels_and_undo() {
+        let pool = voices::test_support::migrated_pool().await;
+        let lines = [
+            live_line(0, "Speaker 1"), live_line(1, "Speaker 2"), live_line(2, "Speaker 3"),
+            live_line(3, "You + Speaker 3"), live_line(4, "Speaker 2"),
+        ];
+        // Rename Speaker 1 to Alice, merge Speaker 2 into the renamed voice,
+        // then move line 2 to Bob. persistSpeakerRename flattens, so Speaker 2
+        // maps straight to Alice.
+        let edits = SpeakerEdits {
+            operations: None,
+            aliases: vec![alias("Speaker 1", "Alice"), alias("Speaker 2", "Alice")],
+            turns: vec![turn(2, "Bob")],
+        };
+        let meeting = saved(&pool, &lines, &edits).await;
+        // editedSpeaker: Alice, Alice, Bob (turn), "You + Speaker 3", Alice.
+        assert_eq!(shown(&pool, &meeting).await, some(&["Alice", "Alice", "Bob", "You + Speaker 3", "Alice"]));
+        voices::test_support::assert_cache_consistent(&pool).await;
+
+        // The rename linked a contact; the merge is listed and undoable.
+        let people: Vec<String> = sqlx::query_scalar("SELECT display_name FROM people ORDER BY display_name")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(people, ["Alice", "Bob"]);
+        let merges = voices::recent_merges(&pool, &meeting).await.unwrap();
+        assert_eq!(merges.len(), 1);
+        assert_eq!((merges[0].label.as_str(), merges[0].target_label.as_str(), merges[0].line_count), ("Speaker 2", "Alice", 2));
+        let mut conn = pool.acquire().await.unwrap();
+        voices::undo_voice_merge(&mut conn, &meeting, &merges[0].voice_id).await.unwrap();
+        drop(conn);
+        assert_eq!(shown(&pool, &meeting).await, some(&["Alice", "Speaker 2", "Bob", "You + Speaker 3", "Speaker 2"]));
+
+        // The single-line move is a reassignment; undoing it restores the native label.
+        let moved = line_id(&pool, &meeting, 2).await;
+        let mut conn = pool.acquire().await.unwrap();
+        voices::undo_reassignment(&mut conn, &meeting, &moved, 0).await.unwrap();
+        drop(conn);
+        assert_eq!(shown(&pool, &meeting).await, some(&["Alice", "Speaker 2", "Speaker 3", "You + Speaker 3", "Speaker 2"]));
+        voices::test_support::assert_cache_consistent(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn merging_into_a_voice_renamed_later_shows_one_name() {
+        let pool = voices::test_support::migrated_pool().await;
+        let lines = [live_line(0, "Speaker 1"), live_line(1, "Speaker 2")];
+        // Merge Speaker 2 into Speaker 1, then rename Speaker 1 to Alice. The
+        // flattened aliases are Speaker 2 -> Alice and Speaker 1 -> Alice; the
+        // operation log keeps the order and direction the user acted in.
+        let edits = SpeakerEdits {
+            aliases: vec![alias("Speaker 2", "Alice"), alias("Speaker 1", "Alice")],
+            operations: Some(vec![alias("Speaker 2", "Speaker 1"), alias("Speaker 1", "Alice")]),
+            turns: vec![],
+        };
+        let meeting = saved(&pool, &lines, &edits).await;
+        // editedSpeaker: Alice, Alice.
+        assert_eq!(shown(&pool, &meeting).await, some(&["Alice", "Alice"]));
+        let merges = voices::recent_merges(&pool, &meeting).await.unwrap();
+        assert_eq!(merges.len(), 1, "one merge to undo");
+        assert_eq!(
+            (merges[0].label.as_str(), merges[0].target_label.as_str(), merges[0].line_count),
+            ("Speaker 2", "Alice", 1),
+            "Speaker 2 is the merged-in voice and Alice (the renamed Speaker 1) the target"
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        voices::undo_voice_merge(&mut conn, &meeting, &merges[0].voice_id).await.unwrap();
+        drop(conn);
+        assert_eq!(shown(&pool, &meeting).await, some(&["Alice", "Speaker 2"]));
+        voices::test_support::assert_cache_consistent(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn flattened_aliases_without_a_log_still_replay() {
+        let pool = voices::test_support::migrated_pool().await;
+        let lines = [live_line(0, "Speaker 1"), live_line(1, "Speaker 2")];
+        // Edits saved by an older build carry no operation log.
+        let edits = SpeakerEdits {
+            aliases: vec![alias("Speaker 2", "Alice"), alias("Speaker 1", "Alice")],
+            operations: None,
+            turns: vec![],
+        };
+        let meeting = saved(&pool, &lines, &edits).await;
+        assert_eq!(shown(&pool, &meeting).await, some(&["Alice", "Alice"]));
+        assert_eq!(voices::recent_merges(&pool, &meeting).await.unwrap().len(), 1);
+        voices::test_support::assert_cache_consistent(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn a_name_renamed_during_the_call_never_becomes_a_contact() {
+        let pool = voices::test_support::migrated_pool().await;
+        let lines = [live_line(0, "Alicia"), live_line(1, "Speaker 2")];
+        let edits = SpeakerEdits {
+            aliases: vec![alias("Alicia", "Alice")],
+            operations: Some(vec![alias("Alicia", "Alice")]),
+            turns: vec![],
+        };
+        let meeting = saved(&pool, &lines, &edits).await;
+        assert_eq!(shown(&pool, &meeting).await, some(&["Alice", "Speaker 2"]));
+        let people: Vec<String> = sqlx::query_scalar("SELECT display_name FROM people ORDER BY display_name")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(people, ["Alice"], "no stray Alicia contact");
+        voices::test_support::assert_cache_consistent(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn aliases_to_you_overlaps_and_names_without_lines() {
+        let pool = voices::test_support::migrated_pool().await;
+        let lines = [live_line(0, "You"), live_line(1, "Speaker 2"), live_line(2, "Speaker 2 + Speaker 3"), live_line(3, "Speaker 3")];
+        let edits = SpeakerEdits {
+            operations: None,
+            aliases: vec![
+                alias("Speaker 2", "You"),
+                // Restoring a name leaves a self alias and one for a name nobody has.
+                alias("Speaker 3", "Speaker 3"),
+                alias("Ghost", "Speaker 3"),
+            ],
+            turns: vec![],
+        };
+        let meeting = saved(&pool, &lines, &edits).await;
+        // editedSpeaker: You, You, "You + Speaker 3", Speaker 3.
+        assert_eq!(shown(&pool, &meeting).await, some(&["You", "You", "You + Speaker 3", "Speaker 3"]));
+        let people: Vec<String> = sqlx::query_scalar("SELECT display_name FROM people").fetch_all(&pool).await.unwrap();
+        assert!(people.is_empty(), "You and Speaker N are never contacts");
+        voices::test_support::assert_cache_consistent(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn turns_clear_or_reshape_a_line_and_unknown_sequences_are_ignored() {
+        let pool = voices::test_support::migrated_pool().await;
+        let lines = [live_line(0, "Speaker 1"), live_line(1, "Speaker 1"), live_line(2, "Speaker 1")];
+        let edits = SpeakerEdits {
+            operations: None,
+            aliases: vec![],
+            turns: vec![turn(0, ""), turn(1, "You + Alice"), turn(99, "Nobody")],
+        };
+        let meeting = saved(&pool, &lines, &edits).await;
+        // editedSpeaker: undefined, "You + Alice", Speaker 1.
+        assert_eq!(
+            shown(&pool, &meeting).await,
+            vec![None, Some("You + Alice".to_string()), Some("Speaker 1".to_string())]
+        );
+        let cleared = line_id(&pool, &meeting, 0).await;
+        let slots: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM transcript_voices WHERE transcript_id = ?")
+            .bind(cleared).fetch_one(&pool).await.unwrap();
+        assert_eq!(slots, 0);
+        voices::test_support::assert_cache_consistent(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_saves_the_same_result_and_legacy_callers_still_work() {
+        let pool = voices::test_support::migrated_pool().await;
+        let lines = [live_line(0, "Speaker 1"), live_line(1, "Speaker 2")];
+        let edits = SpeakerEdits {
+            operations: None,
+            aliases: vec![alias("Speaker 1", "Alice"), alias("Speaker 2", "Alice")],
+            turns: vec![turn(1, "Speaker 4")],
+        };
+        // Recovery goes through the same command with the same payload shape.
+        let live = saved(&pool, &lines, &edits).await;
+        let recovered = saved(&pool, &lines, &edits).await;
+        assert_eq!(shown(&pool, &live).await, shown(&pool, &recovered).await);
+        assert_eq!(shown(&pool, &live).await, some(&["Alice", "Speaker 4"]));
+        for meeting in [&live, &recovered] {
+            let merges = voices::recent_merges(&pool, meeting).await.unwrap();
+            assert_eq!(merges.len(), 0, "the merged voice has no lines left after the move");
+        }
+        voices::test_support::assert_cache_consistent(&pool).await;
+
+        // An older caller: baked labels, no sequence ids, no edits.
+        let segment: TranscriptSegment = serde_json::from_str(
+            r#"{"id":"a","text":"hi","timestamp":"2026-09-27T00:00:00Z","speaker":"Alice"}"#,
+        )
+        .unwrap();
+        assert_eq!(segment.sequence_id, None);
+        let edits: SpeakerEdits = serde_json::from_str("{}").unwrap();
+        let legacy = saved(&pool, &[segment], &edits).await;
+        assert_eq!(shown(&pool, &legacy).await, some(&["Alice"]));
+        voices::test_support::assert_cache_consistent(&pool).await;
     }
 
     #[test]

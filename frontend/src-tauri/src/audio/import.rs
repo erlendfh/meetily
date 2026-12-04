@@ -1228,6 +1228,7 @@ mod tests {
                 duration: Some(1.5),
                 speaker: None,
                 source_type: None,
+                sequence_id: None,
             },
             TranscriptSegment {
                 id: "t-2".to_string(),
@@ -1238,6 +1239,7 @@ mod tests {
                 duration: Some(1.5),
                 speaker: None,
                 source_type: None,
+                sequence_id: None,
             },
         ];
 

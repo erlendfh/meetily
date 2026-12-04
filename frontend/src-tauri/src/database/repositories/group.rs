@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use super::person::normalize_person_name;
+use super::voices::{live_person_voices_cte, LiveScope};
 
 const GROUP_KINDS: [&str; 5] = ["recurring", "customer", "team", "project", "other"];
 const GROUP_COLORS: [&str; 10] = [
@@ -363,17 +364,20 @@ impl GroupsRepository {
     ) -> Result<GroupDetail, sqlx::Error> {
         let group = Self::get(pool, group_id).await?;
 
+        // Presence comes from live person-linked voices: a contact whose voice
+        // was merged away or lost all its lines is not a participant.
         let rows = sqlx::query_as::<_, (String, String, String, Option<f64>, Option<String>, Option<String>)>(
-            "SELECT m.id, m.title, m.created_at, \
+            &format!("{} SELECT m.id, m.title, m.created_at, \
                     (SELECT MAX(COALESCE(t.audio_end_time, t.audio_start_time + COALESCE(t.duration, 0))) \
                      FROM transcripts t WHERE t.meeting_id = m.id), \
                     p.id, p.display_name \
              FROM meetings m \
-             LEFT JOIN person_speakers ps ON ps.meeting_id = m.id \
-             LEFT JOIN people p ON p.id = ps.person_id \
+             LEFT JOIN live_person_voices lv ON lv.meeting_id = m.id \
+             LEFT JOIN people p ON p.id = lv.person_id \
              WHERE m.group_id = ? \
-             ORDER BY m.created_at DESC, p.display_name",
+             ORDER BY m.created_at DESC, p.display_name", live_person_voices_cte(LiveScope::Group)),
         )
+        .bind(group_id)
         .bind(group_id)
         .fetch_all(pool)
         .await?;
@@ -584,4 +588,36 @@ pub async fn api_get_meeting_group(
     GroupsRepository::meeting_group(state.db_manager.pool(), &meeting_id)
         .await
         .map_err(|error| group_error("load meeting group", error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::repositories::voices::test_support::{migrated_pool, people_scenario};
+
+    #[tokio::test]
+    async fn present_lists_only_live_person_voices() {
+        let pool = migrated_pool().await;
+        people_scenario(&pool).await;
+        let group = GroupsRepository::create(
+            &pool,
+            GroupInput { name: "Weekly".into(), color: None, kind: None, description: None, schedule: None },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE meetings SET group_id = ? WHERE id = 'm1'")
+            .bind(&group.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let detail = GroupsRepository::detail(&pool, &group.id, None).await.unwrap();
+        // Carol was merged into an unnamed voice, Dave has no lines and Erin's
+        // only line was reassigned to Alice, so none of them attended.
+        assert_eq!(detail.meetings[0].present, ["Alice", "Bob"]);
+        let mut members: Vec<&str> =
+            detail.frequent.iter().chain(&detail.rare).map(|m| m.display_name.as_str()).collect();
+        members.sort();
+        assert_eq!(members, ["Alice", "Bob"]);
+    }
 }

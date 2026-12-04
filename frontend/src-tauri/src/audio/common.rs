@@ -263,6 +263,7 @@ pub(crate) fn create_transcript_segments(
                 speaker: None,
                 // Retranscription fills this per track; imports stay NULL (one mixed file).
                 source_type: None,
+                sequence_id: None,
             })
         })
         .collect()
@@ -278,7 +279,7 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
         "last_updated": chrono::Utc::now().to_rfc3339(),
         "total_segments": segments.len(),
         "segments": segments.iter().enumerate().map(|(i, s)| {
-            serde_json::json!({
+            let mut segment = serde_json::json!({
                 "id": s.id,
                 "text": s.text,
                 "timestamp": s.timestamp,
@@ -287,7 +288,12 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
                 "duration": s.duration,
                 "speaker": s.speaker,
                 "sequence_id": i
-            })
+            });
+            // Capture provenance is omitted when unknown, like the live writer does.
+            if let Some(source_type) = &s.source_type {
+                segment["source_type"] = serde_json::Value::from(source_type.as_str());
+            }
+            segment
         }).collect::<Vec<_>>()
     });
 
@@ -473,6 +479,7 @@ mod tests {
             duration: Some(3.91),
             speaker: Some("You".to_string()),
             source_type: None,
+            sequence_id: None,
         }];
 
         write_transcripts_json(dir.path(), &segments).unwrap();
@@ -482,5 +489,28 @@ mod tests {
         .unwrap();
 
         assert_eq!(json["segments"][0]["speaker"], "You");
+        assert!(json["segments"][0].get("source_type").is_none());
+    }
+
+    #[test]
+    fn transcript_json_keeps_source_type_when_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let segments = vec![TranscriptSegment {
+            id: "mic-row".to_string(),
+            text: "Hello".to_string(),
+            timestamp: "2026-08-12T22:59:36Z".to_string(),
+            audio_start_time: Some(1.0),
+            audio_end_time: Some(2.0),
+            duration: Some(1.0),
+            speaker: Some("You".to_string()),
+            source_type: Some("mic".to_string()),
+            sequence_id: None,
+        }];
+        write_transcripts_json(dir.path(), &segments).unwrap();
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("transcripts.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["segments"][0]["source_type"], "mic");
     }
 }

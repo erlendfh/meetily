@@ -12,7 +12,7 @@ import { storageService } from '@/services/storageService';
 import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { toast } from 'sonner';
 import { announceChange } from '@/lib/workspace-api';
-import { editedSpeaker } from '@/lib/live-speaker-edits';
+import { saveWithSpeakerEdits } from '@/lib/live-speaker-edits';
 import { transcriptSourceType } from '@/lib/transcript-source';
 
 interface AudioRecoveryStatus {
@@ -169,7 +169,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         id: t.id?.toString() || `${Date.now()}-${index}`,
         text: t.text,
         timestamp: t.timestamp,
-        sequence_id: t.sequenceId || index,
+        // Same key the live edits used (`turns` are by sequence id).
+        sequence_id: t.sequenceId ?? index,
         chunk_start_time: (t as any).chunk_start_time,
         is_partial: (t as any).is_partial || false,
         confidence: t.confidence,
@@ -177,17 +178,24 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         audio_end_time: (t as any).audio_end_time,
         duration: (t as any).duration,
         // IndexedDB stores the live event shape (`source`); map it to speaker.
-        speaker: editedSpeaker(meetingId, t.sequenceId ?? index, (t as any).speaker ?? (t as any).source ?? undefined),
+        // The label stays native; the save replays the meeting's edits over it.
+        speaker: (t as any).speaker ?? (t as any).source ?? undefined,
+        native_speaker: (t as any).speaker ?? (t as any).source ?? undefined,
         // IndexedDB keeps the raw update, including its capture provenance.
         source_type: transcriptSourceType(t as any),
       }));
 
       // 6. Save to backend database using existing save utilities
-      const saveResponse = await storageService.saveMeeting(
-        metadata.title,
+      const saveResponse = await saveWithSpeakerEdits(
+        meetingId,
         formattedTranscripts,
-        folderPath ?? null,
-        new Date(metadata.startTime).toISOString()
+        (lines, speakerEdits) => storageService.saveMeeting(
+          metadata.title,
+          lines,
+          folderPath ?? null,
+          new Date(metadata.startTime).toISOString(),
+          speakerEdits
+        )
       );
 
       const savedMeetingId = saveResponse.meeting_id;

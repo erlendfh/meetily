@@ -1,6 +1,6 @@
 # Undo merge voices: meeting voices as rows — design
 
-Status: proposed (2026-12-03). Tracks erlendfh/meetily#4. It replaces the
+Status: implemented (phases 1–2), 2026-12-04; phase 3 pending. Tracks erlendfh/meetily#4. It replaces the
 merge-history-table design in that issue: merges become reversible pointers
 on voice rows instead of before/after records.
 
@@ -362,3 +362,68 @@ reassignments; a recovery save produces the same result.
 3. **`transcripts.speaker`:** kept for good as a cache. Readers that only
    display labels keep reading it. The coverage test keeps it consistent with
    the voice tables.
+
+## Implementation notes (2026-12-04)
+
+Phases 1 and 2 are implemented on `spec/undo-merge-voices`. Where the code
+differs from the sections above, the code is authoritative. The tables, the
+resolution rule and the no-cascade rule are documented in
+[DATABASE_SCHEMA.md](../../DATABASE_SCHEMA.md).
+
+1. **Legacy order.** Merge or undo on a line saved in the old order (for
+   example `Speaker 3 + You`) recomputes that line with the cache rule, so it
+   becomes `You + Speaker 3`. Lines the operation does not touch stay
+   byte-identical.
+2. **Rerun keeps linked voices.** `persist_speaker_labels` deletes the slots,
+   but keeps person-linked, unmerged voice rows, so carried-forward names land
+   on the same row instead of a deleted and reinserted one. Unlinked voices and
+   merged-away voices are deleted.
+3. **`relabel_person` clash.** Because of `UNIQUE (meeting_id, label)`, when the
+   new name is already another voice's label in a meeting, the renamed
+   person's voice is merged into the voice holding the name
+   (`merge_kind = 'contact'`), and that voice gets the person link.
+4. **Last line reassigned.** Moving a person's last line to someone else keeps
+   the linked voice, so the move can be undone. Phase 2 readers
+   (`live_person_voices_cte`) ignore voices with no lines; the `person_speakers`
+   view still lists them.
+5. **`transcripts.json`.** `rename_meeting_speaker` and
+   `reassign_transcript_speaker` now re-mirror `transcripts.json` like the new
+   undo commands (they did not before).
+6. **Live replay.** `replay_speaker_edits` runs after `finish_rebuild`, which
+   would otherwise drop the merges it creates. An edit that fails with a
+   `Protocol` error is skipped with a warning rather than failing the save. A
+   turn that clears a line, or whose label has a different number of voices
+   than the line, rewrites the line's slots and has no undo. Aliases arrive
+   flattened, so a merge followed by a rename of the target replays as a rename
+   of the first voice and a merge of the second into it; undo then splits the
+   other voice.
+7. **Undo precondition.** `undo_voice_merge` checks that the voice is a
+   `voice`-kind merge in that meeting and that its target still exists, not
+   that the pointer is unchanged since the merge.
+8. **Phase 3.** The `PeopleRepository` readers in `person.rs` (`global_search`,
+   `list_people`, `get_profile`, `load_person_context`, `person_groups`) still
+   read the `person_speakers` view. They must move to `meeting_voices` before
+   the view is dropped.
+9. **Typed names and hidden voices.** When the name typed in a rename or a
+   single-line reassignment belongs to a merged-away voice, that hidden voice is
+   relabelled to the next free `Speaker N` first (it stays merged and
+   undoable), then the edit proceeds as a plain rename or a new voice, instead
+   of routing to the voice's effective target.
+10. **Reassignment moves every slot.** Moving a speaker off a line reassigns
+    every slot of the line that resolves to that speaker; the outcome reports
+    the first slot, and `undo_transcript_reassignment` clears every slot with
+    the same `assigned_voice_id` on that line.
+11. **Label cap.** `compose_label` caps at three parts only for lines of at most
+    three slots (the cap is then implicit); a legacy line with more slots keeps
+    every distinct part. `relabel_person` recomputes only lines through the
+    voices it renamed or merged. `live_person_voices_cte(LiveScope)` seeds from
+    one meeting, one person's meetings or one group's meetings.
+12. **Rerun and contact merges.** `persist_speaker_labels` keeps only effective
+    person-linked voices, so a contact merged into an unnamed speaker is
+    dropped from that meeting by a rerun.
+13. **No in-call undo existed.** The spec assumed that undo during the call
+    removes an alias from localStorage, but no in-call undo UI existed before
+    this change. `undoSpeakerAlias` in `live-speaker-edits.ts` keeps the
+    operation log and the aliases consistent and is tested, but nothing in the
+    UI calls it yet. The "live in-call undo" frontend test therefore covers that
+    helper only.

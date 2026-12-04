@@ -18,6 +18,7 @@ import { Button } from '@/components/ui/button';
 import { useWorkspace } from '@/contexts/WorkspaceContext';
 import { useUserName } from '@/hooks/useUserName';
 import { announceChange } from '@/lib/workspace-api';
+import { undoToastAction, type UndoableSpeakerChange } from '@/lib/speaker-undo';
 import { displaySpeaker, isUserSpeaker, speakerDot, splitSpeakerLabel } from '@/utils/speakerUtils';
 
 export interface SpeakerRenameResult {
@@ -41,6 +42,8 @@ export interface SpeakerIdentityDialogProps {
   onRenamed?: (rename: SpeakerRenameResult) => Promise<void> | void;
   onRenameLive?: (from: string, to: string, scope: 'all' | 'line') => Promise<void> | void;
   onMerge?: (source: string, target: string) => Promise<void> | void;
+  /** After a toast's Undo succeeded; refresh the transcript. */
+  onUndone?: () => Promise<void> | void;
   /** Colour slot of a speaker in this meeting. */
   colorIndexOf?: (speaker: string) => number | undefined;
 }
@@ -57,6 +60,7 @@ export function SpeakerIdentityDialog({
   onRenamed,
   onRenameLive,
   onMerge,
+  onUndone,
   colorIndexOf,
 }: SpeakerIdentityDialogProps) {
   const { people } = useWorkspace();
@@ -97,8 +101,8 @@ export function SpeakerIdentityDialog({
       }
       const result =
         scope === 'line' && transcriptId
-          ? await invoke<{ speaker: string; count: number; removedName: boolean }>('reassign_transcript_speaker', { meetingId, transcriptId, from: current, to: next })
-          : await invoke<{ speaker: string; count: number; removedName: boolean }>('rename_meeting_speaker', { meetingId, from: current, to: next });
+          ? await invoke<{ speaker: string; count: number; removedName: boolean } & UndoableSpeakerChange>('reassign_transcript_speaker', { meetingId, transcriptId, from: current, to: next })
+          : await invoke<{ speaker: string; count: number; removedName: boolean } & UndoableSpeakerChange>('rename_meeting_speaker', { meetingId, from: current, to: next });
       announceChange('people');
       if (result.removedName) {
         const kept = people.some((person) => person.displayName.toLowerCase() === current.toLowerCase());
@@ -109,6 +113,7 @@ export function SpeakerIdentityDialog({
         const shown = result.speaker === 'You' ? displaySpeaker('You', userName) : result.speaker;
         toast.success(scope === 'line' ? `Speaker on this line is now ${shown}` : `${current} is now ${shown}`, {
           description: scope === 'line' ? undefined : `${result.count} line${result.count === 1 ? '' : 's'} updated.`,
+          action: undoToastAction(meetingId, result, onUndone),
         });
       }
       await onRenamed?.({ from: current, to: result.speaker, count: result.count, removedName: result.removedName });

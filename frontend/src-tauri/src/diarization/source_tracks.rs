@@ -573,6 +573,7 @@ mod tests {
             duration: Some(2.0),
             speaker: Some(speaker.into()),
             source_type: source_type.map(str::to_string),
+            sequence_id: None,
         };
         let meeting = TranscriptsRepository::save_transcript(
             &pool,

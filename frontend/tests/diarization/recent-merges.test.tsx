@@ -1,0 +1,40 @@
+import React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { afterEach, expect, mock, test } from 'bun:test';
+const calls: Array<[string, any]> = [];
+let merges: any[] = [];
+mock.module('@tauri-apps/api/core', () => ({invoke: async (command: string, args: any) => {
+  calls.push([command, args]);
+  if (command === 'list_recent_voice_merges') return merges;
+  return {};
+}}));
+mock.module('sonner', () => ({toast: {success: () => {}, error: () => {}}}));
+mock.module('@/hooks/useUserName', () => ({useUserName: () => 'Andrew'}));
+mock.module('@/components/ui/button', () => ({Button: (props:any) => <button {...props}/> }));
+const { RecentMerges } = await import('../../src/components/people/RecentMerges');
+let root: ReactTestRenderer;
+afterEach(async () => {await act(async () => root?.unmount()); calls.length = 0; merges = [];});
+const flatten = (node: any): string => node == null ? '' : typeof node === 'string' ? node : Array.isArray(node) ? node.map(flatten).join('') : flatten(node.children);
+const text = () => flatten(root.toJSON());
+const row = {voiceId: 'v2', label: 'Speaker 2', targetVoiceId: 'v1', targetLabel: 'Alice', mergedAt: new Date().toISOString(), lineCount: 4};
+test('lists merges with line count and undoes one, then reloads', async () => {
+  merges = [row];
+  let undone = 0;
+  await act(async () => {root = create(<RecentMerges meetingId="m1" onUndone={() => { undone++; }}/>);});
+  expect(text()).toContain('Recent merges');
+  expect(text()).toContain('Speaker 2');
+  expect(text()).toContain('Alice');
+  expect(text()).toContain('4 lines');
+  merges = [];
+  await act(async () => root.root.findByType('button').props.onClick());
+  expect(calls).toContainEqual(['undo_voice_merge', {meetingId: 'm1', voiceId: 'v2'}]);
+  expect(undone).toBe(1);
+});
+test('reloads when refreshKey changes and hides when empty', async () => {
+  await act(async () => {root = create(<RecentMerges meetingId="m1" refreshKey={0}/>);});
+  expect(root.toJSON()).toBeNull();
+  merges = [{...row, lineCount: 1}];
+  await act(async () => root.update(<RecentMerges meetingId="m1" refreshKey={1}/>));
+  expect(text()).toContain('1 line');
+  expect(calls.filter(([c]) => c === 'list_recent_voice_merges').length).toBe(2);
+});

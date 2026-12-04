@@ -7,6 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { Transcript } from '@/types';
+import type { SaveSpeakerEdits } from '@/lib/live-speaker-edits';
 
 export interface SaveMeetingRequest {
   meetingTitle: string;
@@ -34,19 +35,24 @@ export class StorageService {
    * @param meetingTitle - Title of the meeting
    * @param transcripts - Array of transcript segments
    * @param folderPath - Optional folder path for audio file
+   * @param speakerEdits - Live speaker edits to replay; `transcripts` then carry native labels
    * @returns Promise with { meeting_id: string }
    */
   async saveMeeting(
     meetingTitle: string,
     transcripts: Transcript[],
     folderPath: string | null,
-    recordingStartedAt?: string | null
+    recordingStartedAt?: string | null,
+    speakerEdits?: SaveSpeakerEdits
   ): Promise<SaveMeetingResponse> {
     return invoke<SaveMeetingResponse>('api_save_transcript', {
       meetingTitle,
       transcripts,
       folderPath,
       recordingStartedAt: recordingStartedAt ?? null,
+      // Live renames, merges and reassignments, replayed natively over the
+      // lines' native labels. Absent means the labels are final.
+      speakerEdits: speakerEdits ?? null,
     });
   }
 
