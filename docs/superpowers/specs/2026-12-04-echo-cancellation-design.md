@@ -193,9 +193,18 @@ timings, not acoustic delay.)
 
 - **Synthetic Rust tests** for the AEC stage: a delayed, filtered copy of a
   far-end signal mixed into the mic, plus an independent local signal. Assert
-  echo reduction of at least a chosen dB, local signal survives during
-  double-talk, and with no echo the output stays within a stated bound of the
-  input. Also: setting off is a passthrough; system capture off skips AEC.
+  echo reduction of at least a chosen dB, local signal is attenuated by at most
+  15 dB during double-talk (attenuated, not erased), and with no echo the
+  output stays within a stated bound of the input. Also: setting off is a
+  passthrough; system capture off skips AEC.
+- **Real-speech check (ignored test):** Microsoft AEC-Challenge synthetic
+  clips (github.com/microsoft/AEC-Challenge, `datasets/synthetic`, fileids 25,
+  43, 45, 111, 112, 134, 154, 162; downloaded locally, never committed). On
+  2026-12-04, default AEC3 measured: double-talk near-end retention −5.6 to
+  −13.4 dB, near-end-alone −1.3 to −3.6 dB, echo reduction 9–32 dB; Whisper
+  large-v3 still transcribed the near-end speech after AEC3 (on clip 111 the
+  raw mic transcribed only the far end). A 6 dB double-talk bound is not
+  achievable with AEC3 at these signal-to-echo ratios (−7 to +8 dB).
 - **Post-call helper tests:** with the flag on, diarization/enrollment/Learn
   voice/retranscription read the cleaned mic and `mic.mp4` is unchanged on
   disk; with the flag off or absent in `metadata.json`, they read raw.
