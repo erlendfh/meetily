@@ -57,6 +57,11 @@ pub struct MeetingMetadata {
     /// The saved mic track itself is always raw. `None` for recordings that predate the flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echo_cancellation: Option<bool>,
+    /// Whether `audio.mp4` mixes the echo-cancelled mic (echo_cancel::playback). Live recordings
+    /// match `echo_cancellation` at start; retranscription can later set it without changing the
+    /// raw tracks. `None` (or `false`) means a raw-mic mix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_echo_cancelled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,6 +316,7 @@ impl RecordingSaver {
             sample_rate: 48000,
             status: "recording".to_string(),
             echo_cancellation: Some(self.echo_cancellation),
+            playback_echo_cancelled: Some(self.echo_cancellation),
         };
 
         // Write initial metadata.json
@@ -632,6 +638,7 @@ mod tests {
             let json = std::fs::read_to_string(saver.meeting_folder.as_ref().unwrap().join("metadata.json")).unwrap();
             let value: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(value["echo_cancellation"], serde_json::Value::Bool(active));
+            assert_eq!(value["playback_echo_cancelled"], serde_json::Value::Bool(active));
         }
     }
 
@@ -643,5 +650,6 @@ mod tests {
             "sample_rate":48000,"status":"completed"}"#;
         let metadata: MeetingMetadata = serde_json::from_str(json).unwrap();
         assert_eq!(metadata.echo_cancellation, None);
+        assert_eq!(metadata.playback_echo_cancelled, None);
     }
 }

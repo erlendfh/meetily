@@ -7,6 +7,7 @@
 
 pub mod labs;
 pub mod offline;
+pub mod playback;
 
 /// Echo statistics from the last processed frame. `None` until AEC3 has converged enough to
 /// report a value.

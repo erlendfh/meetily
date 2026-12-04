@@ -746,6 +746,29 @@ async fn run_retranscription<R: Runtime>(
         warn!("Failed to write transcripts.json: {}", e);
     }
 
+    // Playback: with the setting on, replace a raw-mic audio.mp4 with the echo-cancelled mix.
+    // Runs after the transcript is committed; a failure keeps the old file and flag and is
+    // retried by the next retranscription (it always starts from the raw tracks).
+    let mut playback_echo_cancelled = false;
+    if !RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst)
+        && crate::audio::echo_cancel::playback::playback_rebuild_needed(&folder_path, echo_cancellation)
+    {
+        emit_progress(&app, &meeting_id, "saving", 92, "Removing echo from playback audio...");
+        let folder_for_rebuild = folder_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::audio::echo_cancel::playback::rebuild_playback(&folder_for_rebuild)
+        })
+        .await
+        {
+            Ok(Ok(())) => {
+                playback_echo_cancelled = true;
+                info!("Rebuilt echo-cancelled playback audio for meeting {}", meeting_id);
+            }
+            Ok(Err(e)) => warn!("Playback echo removal failed; audio.mp4 unchanged: {}", e),
+            Err(e) => warn!("Playback echo removal task panicked; audio.mp4 unchanged: {}", e),
+        }
+    }
+
     // Find audio filename for metadata
     let audio_filename = audio_path
         .file_name()
@@ -759,6 +782,7 @@ async fn run_retranscription<R: Runtime>(
         duration_seconds,
         &audio_filename,
         mic_echo_cancelled,
+        playback_echo_cancelled,
     ) {
         warn!("Failed to update metadata.json: {}", e);
     }
@@ -1042,19 +1066,22 @@ async fn get_configured_parakeet_model<R: Runtime>(app: &AppHandle<R>) -> Result
 }
 
 /// Write or update metadata.json for retranscription (preserves existing fields, adds retranscribed_at)
+/// `playback_echo_cancelled` only ever sets the playback flag; `false` leaves any existing value,
+/// because this job did not touch `audio.mp4` (see echo_cancel::playback).
 fn write_retranscription_metadata(
     folder: &Path,
     meeting_id: &str,
     duration_seconds: f64,
     audio_filename: &str,
     echo_cancellation: bool,
+    playback_echo_cancelled: bool,
 ) -> Result<()> {
     let metadata_path = folder.join("metadata.json");
     let temp_path = folder.join(".metadata.json.tmp");
     let now = chrono::Utc::now().to_rfc3339();
 
     // Try to read existing metadata and update it
-    let json = if metadata_path.exists() {
+    let mut json = if metadata_path.exists() {
         let existing = std::fs::read_to_string(&metadata_path)?;
         let mut value: serde_json::Value = serde_json::from_str(&existing)?;
         if let Some(obj) = value.as_object_mut() {
@@ -1081,6 +1108,14 @@ fn write_retranscription_metadata(
             "echo_cancellation": echo_cancellation
         })
     };
+    if playback_echo_cancelled {
+        if let Some(obj) = json.as_object_mut() {
+            obj.insert(
+                crate::audio::echo_cancel::playback::PLAYBACK_FLAG.to_string(),
+                serde_json::json!(true),
+            );
+        }
+    }
 
     let json_string = serde_json::to_string_pretty(&json)?;
     std::fs::write(&temp_path, &json_string)?;
@@ -1216,7 +1251,7 @@ mod tests {
             "audio_file":"voice.m4a", "summary_language":"fr",
             "detected_summary_language":"en", "custom_field":"keep"
         })).unwrap()).unwrap();
-        write_retranscription_metadata(dir.path(), "ignored", 5.16, "voice.m4a", false).unwrap();
+        write_retranscription_metadata(dir.path(), "ignored", 5.16, "voice.m4a", false, false).unwrap();
         let result: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(result["duration_seconds"], 5.16);
         assert_eq!(result["meeting_id"], "original");
@@ -1384,15 +1419,30 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("metadata.json");
             std::fs::write(&path, br#"{"meeting_id":"m","custom_field":"keep","echo_cancellation":false}"#).unwrap();
-            write_retranscription_metadata(dir.path(), "x", 1.0, "a.mp4", flag).unwrap();
+            write_retranscription_metadata(dir.path(), "x", 1.0, "a.mp4", flag, false).unwrap();
             let v: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert_eq!(v["echo_cancellation"], flag);
             assert_eq!(v["custom_field"], "keep");
         }
         let dir = tempfile::tempdir().unwrap();
-        write_retranscription_metadata(dir.path(), "x", 1.0, "a.mp4", true).unwrap();
+        write_retranscription_metadata(dir.path(), "x", 1.0, "a.mp4", true, false).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.path().join("metadata.json")).unwrap()).unwrap();
         assert_eq!(v["echo_cancellation"], true);
+        assert!(v.get("playback_echo_cancelled").is_none());
+    }
+
+    #[test]
+    fn retranscription_metadata_sets_playback_flag_only_on_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.json");
+        std::fs::write(&path, br#"{"meeting_id":"m"}"#).unwrap();
+        let read = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+        write_retranscription_metadata(dir.path(), "x", 1.0, "audio.mp4", true, true).unwrap();
+        assert_eq!(read()["playback_echo_cancelled"], true);
+        // A later job with the setting off leaves the cleaned playback recorded as cleaned.
+        write_retranscription_metadata(dir.path(), "x", 1.0, "audio.mp4", false, false).unwrap();
+        assert_eq!(read()["playback_echo_cancelled"], true);
+        assert_eq!(read()["echo_cancellation"], false);
     }
 
     #[test]

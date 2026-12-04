@@ -116,7 +116,7 @@ struct SourceSampleClock {
 
 impl AudioMixerRingBuffer {
     fn new(sample_rate: u32, mic_enabled: bool, system_enabled: bool) -> Self {
-        Self::with_window_ms(sample_rate, mic_enabled, system_enabled, 50.0)
+        Self::with_window_ms(sample_rate, mic_enabled, system_enabled, MIX_WINDOW_MS)
     }
 
     fn with_window_ms(
@@ -405,7 +405,11 @@ impl AudioMixerRingBuffer {
 /// 1. Always give system some headroom (loopback is near full-scale; mic is quieter dialog).
 /// 2. Duck system further while the local mic is active.
 /// 3. If the sum would clip, shrink **system first** so the mic keeps its level.
-struct ProfessionalAudioMixer;
+pub(crate) struct ProfessionalAudioMixer;
+
+/// Aligned mic/system window length. The mixer ducks per window, so offline rebuilds of
+/// `audio.mp4` (echo_cancel::offline) must use the same length to match a live recording.
+pub(crate) const MIX_WINDOW_MS: f32 = 50.0;
 
 /// Apply user-selected system gain without changing sample count or source timing.
 /// If the gained chunk exceeds -1 dBFS, attenuate the whole chunk so its waveform
@@ -431,11 +435,11 @@ fn apply_system_gain(samples: &mut [f32], gain: f32) -> bool {
 }
 
 impl ProfessionalAudioMixer {
-    fn new(_sample_rate: u32) -> Self {
+    pub(crate) fn new(_sample_rate: u32) -> Self {
         Self
     }
 
-    fn mix_window(&mut self, mic_window: &[f32], sys_window: &[f32]) -> Vec<f32> {
+    pub(crate) fn mix_window(&mut self, mic_window: &[f32], sys_window: &[f32]) -> Vec<f32> {
         let max_len = mic_window.len().max(sys_window.len());
         let mut mixed = Vec::with_capacity(max_len);
 
@@ -1589,7 +1593,9 @@ impl AudioPipeline {
                                     chunk_id: self.chunk_id_counter,
                                     device_type: DeviceType::System,
                                 });
-                                let mixed = self.mixer.mix_window(&mic_window, &sys_window);
+                                // Playback hears the cleaned mic, so the remote voice is not
+                                // doubled by its echo. mic.mp4 above stays raw.
+                                let mixed = self.mixer.mix_window(&mic_clean, &sys_window);
                                 let _ = sender.send(AudioChunk {
                                     data: mixed,
                                     sample_rate: sr,
@@ -1656,7 +1662,7 @@ impl AudioPipeline {
                     (mic_window.clone(), DeviceType::Microphone),
                     (sys_window.clone(), DeviceType::System),
                     (
-                        self.mixer.mix_window(&mic_window, &sys_window),
+                        self.mixer.mix_window(&mic_clean, &sys_window),
                         DeviceType::Mixed,
                     ),
                 ] {
@@ -1949,7 +1955,7 @@ mod ring_buffer_tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn saved_mic_track_is_raw_with_echo_cancellation() {
+    async fn saved_mic_raw_and_playback_mix_cleaned_with_echo_cancellation() {
         let (tx, rx) = mpsc::unbounded_channel();
         let (speech, _speech_rx) = mpsc::unbounded_channel();
         let (tracks, mut tracks_rx) = mpsc::unbounded_channel();
@@ -1971,10 +1977,26 @@ mod ring_buffer_tests {
         drop(tx);
         pipeline.run().await.unwrap();
         let mut recorded = Vec::new();
+        let mut mixed = Vec::new();
         while let Some(chunk) = tracks_rx.recv().await {
-            if matches!(chunk.device_type, DeviceType::Microphone) { recorded.extend(chunk.data); }
+            match chunk.device_type {
+                DeviceType::Microphone => recorded.extend(chunk.data),
+                DeviceType::Mixed => mixed.extend(chunk.data),
+                DeviceType::System => {}
+            }
         }
         assert_eq!(recorded, mic);
+
+        // audio.mp4 mixes the cleaned mic: replay the same windows through a fresh canceller.
+        let mut canceller = crate::audio::echo_cancel::EchoCanceller::new(48_000).unwrap();
+        let mut mixer = ProfessionalAudioMixer::new(48_000);
+        let (mut expected, mut raw_mix) = (Vec::new(), Vec::new());
+        for (m, s) in mic.chunks(2400).zip(system.chunks(2400)) {
+            expected.extend(mixer.mix_window(&canceller.process(m, s), s));
+            raw_mix.extend(mixer.mix_window(m, s));
+        }
+        assert_eq!(mixed, expected);
+        assert_ne!(mixed, raw_mix);
     }
 
     #[test]
