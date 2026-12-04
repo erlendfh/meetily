@@ -16,7 +16,7 @@ fn flag() -> &'static AtomicBool {
 }
 
 /// Read when a recording or retranscription starts; changing it never affects one in progress.
-pub fn enabled() -> bool { flag().load(Ordering::Relaxed) }
+pub fn enabled() -> bool { cfg!(target_os = "macos") && flag().load(Ordering::Relaxed) }
 
 fn save(value: bool) -> Result<(), String> {
     let file = path();
