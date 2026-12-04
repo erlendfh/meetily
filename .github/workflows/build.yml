@@ -107,6 +107,10 @@ jobs:
           # Only aarch64-apple-darwin for Apple Silicon (no Intel support)
           targets: ${{ contains(inputs.platform, 'macos') && 'aarch64-apple-darwin' || '' }}
 
+      - name: Install meson (webrtc-audio-processing bundled build)
+        if: contains(inputs.platform, 'macos')
+        run: brew install meson
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:

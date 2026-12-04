@@ -87,6 +87,12 @@ impl EchoCanceller {
     }
 }
 
+// The canceller moves into a tokio-spawned pipeline, so it must stay `Send` on every platform.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<EchoCanceller>();
+};
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
