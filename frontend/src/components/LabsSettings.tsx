@@ -8,7 +8,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { invoke } from '@tauri-apps/api/core';
-import { AudioWaveform, Eraser, Fingerprint, Gauge, VolumeX, Workflow, X, type LucideIcon } from 'lucide-react';
+import { AudioLines, AudioWaveform, Eraser, Fingerprint, Gauge, VolumeX, Workflow, X, type LucideIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
 import { Avatar } from '@/components/ui/avatar';
@@ -16,6 +16,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { usePlatform } from '@/hooks/usePlatform';
 import { useLabs } from '@/hooks/useLabs';
 import { useVoiceProfiles } from '@/hooks/useVoiceProfiles';
+import { labsFeatureVisible } from '@/lib/labs';
 import { setLabsFeature, syncLabsFromBackend, type LabsFeature } from '@/lib/labs-features';
 import { describeVoiceError, describeVoiceSource, forgetVoice } from '@/lib/voice-profiles';
 
@@ -27,6 +28,7 @@ interface Feature {
   /** Where it shows up or applies once on. */
   where: string;
   windowsOnly?: boolean;
+  macOnly?: boolean;
 }
 
 const GROUPS: Array<{ title: string; features: Feature[] }> = [
@@ -83,6 +85,16 @@ const GROUPS: Array<{ title: string; features: Feature[] }> = [
           "Run Parakeet's encoder on your graphics card through DirectML. Switching reloads the model; if the GPU cannot load it, Parakeet stays on the CPU.",
         where: 'Applies to Parakeet transcription.',
         windowsOnly: true,
+      },
+      {
+        key: 'echoCancellation',
+        icon: AudioLines,
+        title: 'Echo cancellation',
+        description:
+          "Remove the call's audio from your microphone, so people heard through your speakers are not transcribed twice or heard twice in playback. The original microphone and call audio are kept unchanged.",
+        where:
+          'New recordings use it from their start. Retranscription uses the current setting and also cleans the playback audio of older meetings. Identify speakers and Learn voice use the cleaned microphone for meetings recorded with it on.',
+        macOnly: true,
       },
     ],
   },
@@ -231,7 +243,7 @@ export function LabsSettings() {
   return (
     <div className="space-y-6">
       {GROUPS.map((group) => {
-        const features = group.features.filter((feature) => !feature.windowsOnly || platform === 'windows');
+        const features = group.features.filter((feature) => labsFeatureVisible(feature, platform));
         if (features.length === 0) return null;
         return (
           <section key={group.title}>

@@ -35,5 +35,10 @@ echo "Building the Apple Silicon DMG..."
     pnpm exec tauri build --target "$TARGET" --bundles dmg
 )
 
+# Same load commands as the copies inside the DMG's app bundle.
+bash "$FRONTEND_DIR/scripts/assert-macos-system-dylibs.sh" \
+    "$REPO_DIR/target/$TARGET/release/meetily" \
+    "$REPO_DIR/target/$TARGET/release/llama-helper"
+
 echo "Build complete."
 find "$REPO_DIR/target/$TARGET/release/bundle/dmg" -maxdepth 1 -name "*.dmg" -print

@@ -28,6 +28,7 @@
 //! meeting contains and correspondingly reduces transcription cost.
 
 use super::batch_processor::AudioMetricsBatcher;
+use super::echo_cancel::EchoCanceller;
 use crate::batch_audio_metric;
 use anyhow::Result;
 use log::{debug, error, info, warn};
@@ -115,7 +116,7 @@ struct SourceSampleClock {
 
 impl AudioMixerRingBuffer {
     fn new(sample_rate: u32, mic_enabled: bool, system_enabled: bool) -> Self {
-        Self::with_window_ms(sample_rate, mic_enabled, system_enabled, 50.0)
+        Self::with_window_ms(sample_rate, mic_enabled, system_enabled, MIX_WINDOW_MS)
     }
 
     fn with_window_ms(
@@ -404,7 +405,11 @@ impl AudioMixerRingBuffer {
 /// 1. Always give system some headroom (loopback is near full-scale; mic is quieter dialog).
 /// 2. Duck system further while the local mic is active.
 /// 3. If the sum would clip, shrink **system first** so the mic keeps its level.
-struct ProfessionalAudioMixer;
+pub(crate) struct ProfessionalAudioMixer;
+
+/// Aligned mic/system window length. The mixer ducks per window, so offline rebuilds of
+/// `audio.mp4` (echo_cancel::offline) must use the same length to match a live recording.
+pub(crate) const MIX_WINDOW_MS: f32 = 50.0;
 
 /// Apply user-selected system gain without changing sample count or source timing.
 /// If the gained chunk exceeds -1 dBFS, attenuate the whole chunk so its waveform
@@ -430,11 +435,11 @@ fn apply_system_gain(samples: &mut [f32], gain: f32) -> bool {
 }
 
 impl ProfessionalAudioMixer {
-    fn new(_sample_rate: u32) -> Self {
+    pub(crate) fn new(_sample_rate: u32) -> Self {
         Self
     }
 
-    fn mix_window(&mut self, mic_window: &[f32], sys_window: &[f32]) -> Vec<f32> {
+    pub(crate) fn mix_window(&mut self, mic_window: &[f32], sys_window: &[f32]) -> Vec<f32> {
         let max_len = mic_window.len().max(sys_window.len());
         let mut mixed = Vec::with_capacity(max_len);
 
@@ -1167,6 +1172,19 @@ pub struct AudioPipeline {
     system_limiter_hit_since_emit: bool,
     last_mic_input: std::time::Instant,
     last_system_input: std::time::Instant,
+    /// Owned by this pipeline task. Cleans only the copy of the mic window that feeds the mic
+    /// VAD/transcription; saved tracks stay raw. State persists across mixer discontinuities
+    /// and timeline resets so convergence is not lost.
+    echo_canceller: Option<EchoCanceller>,
+    /// Mic samples processed by the canceller (pipeline time, not wall time) for the health log.
+    echo_health: EchoHealth,
+}
+
+/// Counters for the periodic echo-cancellation health log, in samples of pipeline time.
+#[derive(Default)]
+struct EchoHealth {
+    processed: u64,
+    at_last_log: u64,
 }
 
 impl AudioPipeline {
@@ -1255,6 +1273,8 @@ impl AudioPipeline {
             system_limiter_hit_since_emit: false,
             last_mic_input: std::time::Instant::now(),
             last_system_input: std::time::Instant::now(),
+            echo_canceller: None,
+            echo_health: EchoHealth::default(),
         })
     }
 
@@ -1284,6 +1304,32 @@ impl AudioPipeline {
                 &mut self.chunk_id_counter,
             );
         }
+    }
+
+    /// Mic window as the live transcription should see it: echo-cancelled against the matching
+    /// system window when a canceller exists, otherwise the input unchanged. Both slices span
+    /// the same wall-clock window, which AEC3 needs to estimate the acoustic delay.
+    /// An associated fn (not `&mut self`) so call sites can borrow the result while also passing
+    /// `&mut self.mic_vad`; with no canceller it borrows `mic` and copies nothing.
+    fn mic_for_vad<'a>(
+        canceller: &mut Option<EchoCanceller>,
+        health: &mut EchoHealth,
+        sample_rate: u32,
+        mic: &'a [f32],
+        sys: &[f32],
+    ) -> std::borrow::Cow<'a, [f32]> {
+        let Some(canceller) = canceller.as_mut() else {
+            return std::borrow::Cow::Borrowed(mic);
+        };
+        let cleaned = canceller.process(mic, sys);
+        health.processed += mic.len() as u64;
+        if health.processed - health.at_last_log >= 60 * sample_rate as u64 {
+            health.at_last_log = health.processed;
+            let stats = canceller.stats();
+            // erle_db is AEC3's own estimate, which under-reports on some signals.
+            info!("Echo cancellation: AEC3 erle estimate={:?}dB delay={:?}ms", stats.erle_db, stats.delay_ms);
+        }
+        std::borrow::Cow::Owned(cleaned)
     }
 
     /// Run VAD on one source and enqueue any finished speech segments for Whisper.
@@ -1510,9 +1556,10 @@ impl AudioPipeline {
                             // separate sample streams + VAD state — so when both
                             // sides talk at once neither is soft-limited into the
                             // other before Whisper, and device_type is exact.
+                            let mic_clean = Self::mic_for_vad(&mut self.echo_canceller, &mut self.echo_health, self.sample_rate, &mic_window, &sys_window);
                             Self::emit_source_speech(
                                 &mut self.mic_vad,
-                                &mic_window,
+                                &mic_clean,
                                 DeviceType::Microphone,
                                 &self.transcription_sender,
                                 &mut self.chunk_id_counter,
@@ -1546,7 +1593,9 @@ impl AudioPipeline {
                                     chunk_id: self.chunk_id_counter,
                                     device_type: DeviceType::System,
                                 });
-                                let mixed = self.mixer.mix_window(&mic_window, &sys_window);
+                                // Playback hears the cleaned mic, so the remote voice is not
+                                // doubled by its echo. mic.mp4 above stays raw.
+                                let mixed = self.mixer.mix_window(&mic_clean, &sys_window);
                                 let _ = sender.send(AudioChunk {
                                     data: mixed,
                                     sample_rate: sr,
@@ -1591,9 +1640,10 @@ impl AudioPipeline {
         );
 
         while let Some((mic_window, sys_window)) = self.ring_buffer.extract_remaining() {
+            let mic_clean = Self::mic_for_vad(&mut self.echo_canceller, &mut self.echo_health, self.sample_rate, &mic_window, &sys_window);
             Self::emit_source_speech(
                 &mut self.mic_vad,
-                &mic_window,
+                &mic_clean,
                 DeviceType::Microphone,
                 &self.transcription_sender,
                 &mut self.chunk_id_counter,
@@ -1612,7 +1662,7 @@ impl AudioPipeline {
                     (mic_window.clone(), DeviceType::Microphone),
                     (sys_window.clone(), DeviceType::System),
                     (
-                        self.mixer.mix_window(&mic_window, &sys_window),
+                        self.mixer.mix_window(&mic_clean, &sys_window),
                         DeviceType::Mixed,
                     ),
                 ] {
@@ -1703,6 +1753,7 @@ impl AudioPipelineManager {
         system_device_name: String,
         system_device_kind: super::device_detection::InputDeviceKind,
         level_sender: Option<mpsc::UnboundedSender<AudioLevels>>,
+        echo_canceller: Option<EchoCanceller>,
     ) -> Result<()>
     where F: FnOnce() -> Result<mpsc::UnboundedSender<AudioChunk>> {
         // Log device information for adaptive buffering
@@ -1740,6 +1791,7 @@ impl AudioPipelineManager {
 
         // Connect live level meter output (mic + system) for the frontend visualizer
         pipeline.level_sender = level_sender;
+        pipeline.echo_canceller = echo_canceller;
 
         let handle = tokio::spawn(async move { pipeline.run().await });
 
@@ -1864,6 +1916,87 @@ mod ring_buffer_tests {
         }
         assert_eq!(mic, [vec![0.1; 960], vec![0.3; 960]].concat());
         assert_eq!(sys, [vec![0.2; 960], vec![0.4; 960]].concat());
+    }
+
+    fn test_pipeline(
+        rx: mpsc::UnboundedReceiver<AudioChunk>,
+        speech: mpsc::UnboundedSender<AudioChunk>,
+    ) -> AudioPipeline {
+        AudioPipeline::new(rx, speech, RecordingState::new(), 1000, 48_000,
+            "mic".into(), super::super::device_detection::InputDeviceKind::Unknown,
+            "system".into(), super::super::device_detection::InputDeviceKind::Unknown).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mic_for_vad_without_canceller_is_identity() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (speech, _speech_rx) = mpsc::unbounded_channel();
+        let mut pipeline = test_pipeline(rx, speech);
+        let mic = vec![0.25_f32; 2400];
+        let sys = vec![0.5_f32; 2400];
+        let out = AudioPipeline::mic_for_vad(&mut pipeline.echo_canceller, &mut EchoHealth::default(), 48_000, &mic, &sys);
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*out, &mic[..]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn mic_for_vad_with_canceller_preserves_length() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (speech, _speech_rx) = mpsc::unbounded_channel();
+        let mut pipeline = test_pipeline(rx, speech);
+        pipeline.echo_canceller = Some(crate::audio::echo_cancel::EchoCanceller::new(48_000).unwrap());
+        for len in [2400, 1000] {
+            let (mic, sys) = (vec![0.1_f32; len], vec![0.2_f32; len]);
+            let out = AudioPipeline::mic_for_vad(&mut pipeline.echo_canceller, &mut EchoHealth::default(), 48_000, &mic, &sys);
+            assert_eq!(out.len(), len);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn saved_mic_raw_and_playback_mix_cleaned_with_echo_cancellation() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (speech, _speech_rx) = mpsc::unbounded_channel();
+        let (tracks, mut tracks_rx) = mpsc::unbounded_channel();
+        let mut pipeline = test_pipeline(rx, speech);
+        pipeline.recording_sender_for_mixed = Some(tracks);
+        pipeline.echo_canceller = Some(crate::audio::echo_cancel::EchoCanceller::new(48_000).unwrap());
+        // Whole 50 ms windows (2400 samples); mic is the system signal delayed by 480 samples.
+        let system: Vec<f32> = (0..2400 * 20).map(|i| ((i * 7919 % 2003) as f32 / 1001.5 - 1.0) * 0.3).collect();
+        let mut mic = vec![0.0_f32; 480];
+        mic.extend(system.iter().map(|v| v * 0.5));
+        mic.truncate(system.len());
+        for (index, (m, s)) in mic.chunks(2400).zip(system.chunks(2400)).enumerate() {
+            let timestamp = index as f64 * 0.05;
+            tx.send(AudioChunk { data: m.to_vec(), sample_rate: 48_000, timestamp,
+                chunk_id: index as u64 * 2, device_type: DeviceType::Microphone }).unwrap();
+            tx.send(AudioChunk { data: s.to_vec(), sample_rate: 48_000, timestamp,
+                chunk_id: index as u64 * 2 + 1, device_type: DeviceType::System }).unwrap();
+        }
+        drop(tx);
+        pipeline.run().await.unwrap();
+        let mut recorded = Vec::new();
+        let mut mixed = Vec::new();
+        while let Some(chunk) = tracks_rx.recv().await {
+            match chunk.device_type {
+                DeviceType::Microphone => recorded.extend(chunk.data),
+                DeviceType::Mixed => mixed.extend(chunk.data),
+                DeviceType::System => {}
+            }
+        }
+        assert_eq!(recorded, mic);
+
+        // audio.mp4 mixes the cleaned mic: replay the same windows through a fresh canceller.
+        let mut canceller = crate::audio::echo_cancel::EchoCanceller::new(48_000).unwrap();
+        let mut mixer = ProfessionalAudioMixer::new(48_000);
+        let (mut expected, mut raw_mix) = (Vec::new(), Vec::new());
+        for (m, s) in mic.chunks(2400).zip(system.chunks(2400)) {
+            expected.extend(mixer.mix_window(&canceller.process(m, s), s));
+            raw_mix.extend(mixer.mix_window(m, s));
+        }
+        assert_eq!(mixed, expected);
+        assert_ne!(mixed, raw_mix);
     }
 
     #[test]

@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { convertFileSrc } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getMeetingAudio } from '@/lib/workspace-api';
 
 export type AudioStatus = 'loading' | 'ready' | 'unavailable' | 'error';
@@ -41,6 +42,27 @@ export function useMeetingAudio(meetingId: string | null | undefined): MeetingAu
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [rate, setRateState] = useState(1);
+  // Retranscription with echo cancellation on can replace audio.mp4 in place, so reload
+  // the element when a job for this meeting finishes.
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    if (!meetingId) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ meeting_id: string }>('retranscription-complete', (event) => {
+      if (event.payload.meeting_id === meetingId) setReloadKey((key) => key + 1);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [meetingId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -63,7 +85,9 @@ export function useMeetingAudio(meetingId: string | null | undefined): MeetingAu
         setPath(audio.path);
         const element = new Audio();
         element.preload = 'metadata';
-        element.src = convertFileSrc(audio.path);
+        // Same path after a rebuild: the query keeps the WebView from reusing cached bytes.
+        const src = convertFileSrc(audio.path);
+        element.src = reloadKey ? `${src}?v=${reloadKey}` : src;
         element.onloadedmetadata = () => {
           if (cancelled) return;
           setDuration(Number.isFinite(element.duration) ? element.duration : 0);
@@ -87,7 +111,7 @@ export function useMeetingAudio(meetingId: string | null | undefined): MeetingAu
       }
       audioRef.current = null;
     };
-  }, [meetingId]);
+  }, [meetingId, reloadKey]);
 
   // Smooth clock while playing.
   useEffect(() => {

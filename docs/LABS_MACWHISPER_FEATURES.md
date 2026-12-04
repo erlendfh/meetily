@@ -30,6 +30,8 @@ used:
   combines or removes their voice.
 - Whisper silence guard and Parakeet GPU: tagged on the engine they change in
   Settings > Transcription.
+- Echo cancellation (macOS only, off by default): a switch in Settings > Labs
+  that takes effect at the next recording. See "Echo cancellation" below.
 - Clean transcript: a Clean/Verbatim switch in the meeting player. With Labs
   off the transcript still hides simple fillers, as before.
 
@@ -141,6 +143,101 @@ setting is enabled; export paths continue to use the saved raw text. The clean
 version is derived at use time, so it does not suppress acoustic tokens,
 alter words in other languages, or claim a second timestamp track. More
 aggressive phrase removal and LLM rewriting would risk changing meaning.
+
+## Echo cancellation
+
+Status: implemented and unit-tested. Not qualified on real meetings. Not
+installed or published as a release. Design and measurements:
+`docs/superpowers/specs/2026-12-04-echo-cancellation-design.md` (tracks
+erlendfh/meetily#3).
+
+Without headphones the microphone hears remote participants through the
+speakers, so the mic track repeats their words. The Labs switch removes that
+echo from the microphone before it is transcribed, and from the mixed playback
+file (`audio.mp4`), where the remote voice would otherwise play twice.
+
+Data flow:
+
+- Live: `audio/pipeline.rs` runs `EchoCanceller` (WebRTC AEC3 through
+  `webrtc-audio-processing` 2.1, `audio/echo_cancel/mod.rs`) on each aligned mic
+  window with the matching system window as far end, between `extract_window`
+  and mic VAD (`mic_for_vad`; no copy when off). The same cleaned window goes
+  into the playback mix (`ProfessionalAudioMixer::mix_window`); the saved
+  `mic.mp4` and `system.mp4` stay raw. A health line is logged every 60 s of
+  pipeline time. `metadata.json` gets `"echo_cancellation"` and
+  `"playback_echo_cancelled"` when recording starts (`recording_saver.rs`,
+  `recording_manager.rs`). The canceller exists only when system audio is
+  recorded (`canceller_for_recording`).
+- Post call: `audio/echo_cancel/offline.rs` (`meeting_echo_cancellation`,
+  `cancel_echo_samples`, `write_cleaned_mic_wav`) rebuilds a cleaned mic from
+  the raw tracks into a temp WAV. Identify Speakers (dual-track branch) and
+  Learn voice follow the meeting's recorded flag, not the current setting.
+  Retranscription follows the current setting and rewrites the flag. Details
+  and failure rules: [LOCAL_MULTI_SPEAKER.md](LOCAL_MULTI_SPEAKER.md).
+- Playback rebuild: `audio/echo_cancel/playback.rs`. After a retranscription
+  commits with the setting on, `playback_rebuild_needed` checks for `mic.mp4`,
+  `system.mp4` and `audio.mp4` and that `"playback_echo_cancelled"` is not
+  `true`; `rebuild_playback` then decodes both raw tracks at their native rate,
+  cancels, mixes in the live 50 ms windows (`MIX_WINDOW_MS`), encodes AAC to a
+  temp file and renames it over `audio.mp4`. Only then is the flag set. A
+  failure is logged and leaves the old file and flag; the next retranscription
+  retries from the raw tracks. The separate flag is needed because
+  `"echo_cancellation"` describes the transcript and follows the setting.
+  Turning the setting off never reverts playback to a raw mix.
+  `useMeetingAudio` reloads the player on `retranscription-complete` for the
+  open meeting.
+- Settings: `audio/echo_cancel/labs.rs` (`get/set_echo_cancellation_enabled`),
+  `labsFeatureVisible` in `frontend/src/lib/labs.ts`, row in `LabsSettings.tsx`.
+  The switch is shown on macOS only; other platforms get a stub canceller.
+
+Tests: `cargo test -p meetily --lib echo_cancel` (delayed filtered echo
+cancelled, local speech kept in double talk, zero reference passes through,
+partial tail, unsupported rate, offline flag parsing and round trip), plus
+`pipeline` and `retranscription` filters (the pipeline test checks the live
+mix equals the cleaned-mic mix; `echo_cancel::playback` covers the rebuild
+decision, the flag, and at least 10 dB less echo in a rebuilt synthetic mix);
+Bun `tests/labs-echo-cancellation.test.ts`. The ignored
+`rebuild_playback_on_meeting_copy` test runs the real decode/encode path on a
+copy of a meeting (`MEETING_DIR`, optional `PLAYBACK_OUT`): a 147 s recording
+rebuilt in about 12 s with duration within 20 ms.
+The ignored `aec_challenge_double_talk_clips` test runs real speech from the
+Microsoft AEC-Challenge synthetic clips (set `AEC_CHALLENGE_DIR`; clips are not
+committed). Measured by that Rust test (best-lag projection): ERLE 11.1 to
+33.3 dB and near-end retention -2.5 to -6.9 dB. An earlier Python spike with
+livekit's AEC3 on the same clips measured double-talk near-end retention of
+-5.6 to -13.4 dB and echo reduction of 9 to 32 dB. The synthetic harmonic test
+stays under its 15 dB bound. These are clips, not meetings.
+
+Remaining limits:
+
+- Muting system audio re-admits echo: the canceller then runs on a zero
+  reference while the speakers may still play.
+- Windows is not offered.
+- Real-meeting qualification is pending: laptop speakers versus headphones,
+  and Identify Speakers enrollment on an echo-only meeting.
+- Quiet words over a remote talker can be attenuated (see the measurements
+  above; they are clips, not meetings).
+- Retranscription cleans the mic only when both `mic.mp4` and `system.mp4`
+  exist, rewrites the flag to whether it actually cleaned, and aborts with rows
+  untouched if echo cancellation fails.
+- The health log's AEC3 erle and delay estimates are rough indicators: a
+  synthetic 63.9 dB cancellation read 0.18 dB erle, and 16 ms against an
+  injected 60 ms delay.
+- Qualification check: echo leakage during loud passages with system gain at
+  1.0 and above. The far-end reference is taken after `apply_system_gain`,
+  whose limiter scales whole chunks.
+- Qualification check: try AEC3 with its high-pass filter enabled and compare.
+- The Windows build and `verify-windows-release.mjs` have not been run for this
+  branch.
+- Meetings recorded with the switch off are never cleaned after the fact by
+  Identify Speakers or Learn voice; only retranscription applies the current
+  setting.
+- Building on macOS needs meson (see DEVELOPMENT_MAP.md).
+- Cleaned playback carries the canceller's double-talk attenuation of the
+  local voice and an unconverged first second or so. The raw tracks are kept,
+  but no UI restores a raw mix.
+- Each rebuild re-encodes `audio.mp4` from the raw tracks (one AAC
+  generation, not cumulative).
 
 ## Verification and release status
 

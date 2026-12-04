@@ -544,8 +544,44 @@ async fn meeting_share(
     if turns.is_empty() {
         return Err(no_clear_turn());
     }
-    let vectors = tokio::task::spawn_blocking(move || embed_turns(&track, &turns))
-        .await.map_err(|error| Meeting(error.to_string()))?.map_err(|error| Meeting(error.to_string()))?;
+    // The recorded flag decides whether the mic was echo-cancelled at capture; the system
+    // track is never cleaned.
+    let clean_mic = learn_track == SourceTrack::Mic
+        && crate::audio::echo_cancel::offline::meeting_echo_cancellation(Path::new(&folder));
+    let system_track = PathBuf::from(&folder).join("system.mp4");
+    if clean_mic && !system_track.is_file() {
+        return Err(Meeting(
+            "This meeting's microphone audio needs the call audio to remove echo, but system.mp4 is missing.".into(),
+        ));
+    }
+    let folder_for_blocking = folder.clone();
+    let vectors = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<f32>>> {
+        if !clean_mic {
+            return embed_turns(&track, &turns);
+        }
+        let (mic_wav, mic_temp) = super::ensure_wav(&track)?;
+        let system = super::ensure_wav(&system_track);
+        let cleaned = match &system {
+            Ok((system_wav, _)) => crate::audio::echo_cancel::offline::mic_for_post_call(
+                Path::new(&folder_for_blocking),
+                &mic_wav,
+                Some(system_wav),
+            )
+            .map(|(path, _)| path),
+            Err(error) => Err(anyhow::anyhow!(error.to_string())),
+        };
+        if mic_temp {
+            let _ = std::fs::remove_file(&mic_wav);
+        }
+        if let Ok((system_wav, true)) = &system {
+            let _ = std::fs::remove_file(system_wav);
+        }
+        let cleaned = cleaned?;
+        let vectors = embed_turns(&cleaned, &turns);
+        let _ = std::fs::remove_file(&cleaned);
+        vectors
+    })
+    .await.map_err(|error| Meeting(error.to_string()))?.map_err(|error| Meeting(error.to_string()))?;
     if vectors.is_empty() {
         return Err(no_clear_turn());
     }
