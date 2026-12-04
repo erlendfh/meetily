@@ -57,10 +57,8 @@ impl EchoCanceller {
             if self.processor.analyze_render_frame([f]).is_err() {
                 continue;
             }
-            let mut frame = [m.to_vec()];
-            if self.processor.process_capture_frame(&mut frame).is_ok() {
-                m.copy_from_slice(&frame[0]);
-            }
+            // Processed in place; a failed frame is left as captured.
+            let _ = self.processor.process_capture_frame([m]);
         }
         out
     }
@@ -118,8 +116,10 @@ mod tests {
 
     const SR: usize = 48_000;
     const SECS: usize = 8;
-    /// AEC3 attenuates rather than erases near-end speech during double talk; real-speech clips
-    /// measured 5.6-13.4 dB.
+    /// AEC3 attenuates rather than erases near-end speech during double talk. An earlier Python
+    /// spike (livekit AEC3, AEC-Challenge clips) measured near-end retention of -5.6 to -13.4 dB;
+    /// the ignored Rust test `aec_challenge_double_talk_clips` (best-lag projection) measured
+    /// -2.5 to -6.9 dB.
     const MAX_DOUBLE_TALK_LOSS_DB: f64 = 15.0;
 
     struct Lcg(u64);

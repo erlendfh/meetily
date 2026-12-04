@@ -27,12 +27,17 @@ pub fn meeting_echo_cancellation(folder: &Path) -> bool {
 /// A canceller construction failure is returned, never replaced by the raw mic.
 pub fn cancel_echo_samples(mic: &[f32], system: &[f32], sample_rate: u32) -> Result<Vec<f32>> {
     let mut canceller = EchoCanceller::new(sample_rate)?;
-    let len = mic.len().max(system.len());
-    let mut mic_padded = mic.to_vec();
-    mic_padded.resize(len, 0.0);
-    let mut system_padded = system.to_vec();
-    system_padded.resize(len, 0.0);
-    let mut cleaned = canceller.process(&mic_padded, &system_padded);
+    // Equal lengths are the normal case; only copy when one side needs padding.
+    let mut cleaned = if mic.len() == system.len() {
+        canceller.process(mic, system)
+    } else {
+        let len = mic.len().max(system.len());
+        let mut mic_padded = mic.to_vec();
+        mic_padded.resize(len, 0.0);
+        let mut system_padded = system.to_vec();
+        system_padded.resize(len, 0.0);
+        canceller.process(&mic_padded, &system_padded)
+    };
     cleaned.truncate(mic.len());
     Ok(cleaned)
 }
