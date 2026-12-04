@@ -1173,8 +1173,14 @@ pub struct AudioPipeline {
     /// and timeline resets so convergence is not lost.
     echo_canceller: Option<EchoCanceller>,
     /// Mic samples processed by the canceller (pipeline time, not wall time) for the health log.
-    echo_samples_processed: u64,
-    echo_samples_at_last_log: u64,
+    echo_health: EchoHealth,
+}
+
+/// Counters for the periodic echo-cancellation health log, in samples of pipeline time.
+#[derive(Default)]
+struct EchoHealth {
+    processed: u64,
+    at_last_log: u64,
 }
 
 impl AudioPipeline {
@@ -1264,8 +1270,7 @@ impl AudioPipeline {
             last_mic_input: std::time::Instant::now(),
             last_system_input: std::time::Instant::now(),
             echo_canceller: None,
-            echo_samples_processed: 0,
-            echo_samples_at_last_log: 0,
+            echo_health: EchoHealth::default(),
         })
     }
 
@@ -1300,15 +1305,22 @@ impl AudioPipeline {
     /// Mic window as the live transcription should see it: echo-cancelled against the matching
     /// system window when a canceller exists, otherwise the input unchanged. Both slices span
     /// the same wall-clock window, which AEC3 needs to estimate the acoustic delay.
-    fn mic_for_vad<'a>(&mut self, mic: &'a [f32], sys: &[f32]) -> std::borrow::Cow<'a, [f32]> {
-        let Some(canceller) = self.echo_canceller.as_mut() else {
+    /// An associated fn (not `&mut self`) so call sites can borrow the result while also passing
+    /// `&mut self.mic_vad`; with no canceller it borrows `mic` and copies nothing.
+    fn mic_for_vad<'a>(
+        canceller: &mut Option<EchoCanceller>,
+        health: &mut EchoHealth,
+        sample_rate: u32,
+        mic: &'a [f32],
+        sys: &[f32],
+    ) -> std::borrow::Cow<'a, [f32]> {
+        let Some(canceller) = canceller.as_mut() else {
             return std::borrow::Cow::Borrowed(mic);
         };
         let cleaned = canceller.process(mic, sys);
-        self.echo_samples_processed += mic.len() as u64;
-        let interval = 60 * self.sample_rate as u64;
-        if self.echo_samples_processed - self.echo_samples_at_last_log >= interval {
-            self.echo_samples_at_last_log = self.echo_samples_processed;
+        health.processed += mic.len() as u64;
+        if health.processed - health.at_last_log >= 60 * sample_rate as u64 {
+            health.at_last_log = health.processed;
             let stats = canceller.stats();
             // erle_db is AEC3's own estimate, which under-reports on some signals.
             info!("Echo cancellation: AEC3 erle estimate={:?}dB delay={:?}ms", stats.erle_db, stats.delay_ms);
@@ -1540,7 +1552,7 @@ impl AudioPipeline {
                             // separate sample streams + VAD state — so when both
                             // sides talk at once neither is soft-limited into the
                             // other before Whisper, and device_type is exact.
-                            let mic_clean = self.mic_for_vad(&mic_window, &sys_window).into_owned();
+                            let mic_clean = Self::mic_for_vad(&mut self.echo_canceller, &mut self.echo_health, self.sample_rate, &mic_window, &sys_window);
                             Self::emit_source_speech(
                                 &mut self.mic_vad,
                                 &mic_clean,
@@ -1622,7 +1634,7 @@ impl AudioPipeline {
         );
 
         while let Some((mic_window, sys_window)) = self.ring_buffer.extract_remaining() {
-            let mic_clean = self.mic_for_vad(&mic_window, &sys_window).into_owned();
+            let mic_clean = Self::mic_for_vad(&mut self.echo_canceller, &mut self.echo_health, self.sample_rate, &mic_window, &sys_window);
             Self::emit_source_speech(
                 &mut self.mic_vad,
                 &mic_clean,
@@ -1916,7 +1928,7 @@ mod ring_buffer_tests {
         let mut pipeline = test_pipeline(rx, speech);
         let mic = vec![0.25_f32; 2400];
         let sys = vec![0.5_f32; 2400];
-        let out = pipeline.mic_for_vad(&mic, &sys);
+        let out = AudioPipeline::mic_for_vad(&mut pipeline.echo_canceller, &mut EchoHealth::default(), 48_000, &mic, &sys);
         assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
         assert_eq!(&*out, &mic[..]);
     }
@@ -1930,7 +1942,7 @@ mod ring_buffer_tests {
         pipeline.echo_canceller = Some(crate::audio::echo_cancel::EchoCanceller::new(48_000).unwrap());
         for len in [2400, 1000] {
             let (mic, sys) = (vec![0.1_f32; len], vec![0.2_f32; len]);
-            let out = pipeline.mic_for_vad(&mic, &sys);
+            let out = AudioPipeline::mic_for_vad(&mut pipeline.echo_canceller, &mut EchoHealth::default(), 48_000, &mic, &sys);
             assert_eq!(out.len(), len);
         }
     }
