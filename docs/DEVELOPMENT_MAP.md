@@ -521,8 +521,10 @@ not mean these model tests ran. Use nonprivate fixtures and report synthetic
 throughput separately from real-call accuracy and concurrent-ASR performance.
 
 Do not run Next builds concurrently with native commands embedding `frontend/out`
-or with standalone TypeScript checking. When using pnpm in this environment,
-`PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE=false` avoids the known store-layout issue.
+or with standalone TypeScript checking. Run pnpm locally without
+`PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE=false`: with an existing `node_modules`
+it makes pnpm try to purge and reinstall modules, which aborts in a non-interactive
+shell. CI (`.github/workflows/pr-checks.yml`) still sets it on fresh checkouts.
 
 | Note | Purpose |
 | --- | --- |
