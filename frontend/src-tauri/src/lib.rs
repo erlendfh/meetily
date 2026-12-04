@@ -699,6 +699,8 @@ pub fn run() {
             parakeet_engine::commands::parakeet_init,
             parakeet_engine::labs::get_parakeet_gpu_enabled,
             parakeet_engine::labs::set_parakeet_gpu_enabled,
+            audio::echo_cancel::labs::get_echo_cancellation_enabled,
+            audio::echo_cancel::labs::set_echo_cancellation_enabled,
             parakeet_engine::commands::parakeet_get_available_models,
             parakeet_engine::commands::parakeet_load_model,
             parakeet_engine::commands::parakeet_get_current_model,

@@ -5,6 +5,8 @@
 //! and sample-aligned (the same wall-clock span), so AEC3 only has to estimate the acoustic path
 //! delay itself.
 
+pub mod labs;
+
 /// Echo statistics from the last processed frame. `None` until AEC3 has converged enough to
 /// report a value.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

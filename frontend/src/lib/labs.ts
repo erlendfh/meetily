@@ -5,6 +5,7 @@ export interface LabsPreferences {
   whisperSilenceGuard: boolean;
   cleanTranscript: boolean;
   parakeetGpu: boolean;
+  echoCancellation: boolean;
 }
 
 export const defaultLabsPreferences: LabsPreferences = {
@@ -14,7 +15,18 @@ export const defaultLabsPreferences: LabsPreferences = {
   whisperSilenceGuard: false,
   cleanTranscript: false,
   parakeetGpu: false,
+  echoCancellation: false,
 };
+
+/** `platform` is the value from usePlatform ('macos' | 'windows' | 'linux' | 'unknown'). */
+export function labsFeatureVisible(
+  feature: { windowsOnly?: boolean; macOnly?: boolean },
+  platform: string,
+): boolean {
+  if (feature.windowsOnly && platform !== 'windows') return false;
+  if (feature.macOnly && platform !== 'macos') return false;
+  return true;
+}
 
 const key = 'meetily-labs-v1';
 export const LABS_CHANGED_EVENT = 'meetily-labs-changed';
