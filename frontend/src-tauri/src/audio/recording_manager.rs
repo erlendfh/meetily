@@ -110,6 +110,9 @@ impl RecordingManager {
         // Start the audio processing pipeline with FFmpeg adaptive mixer
         // Pipeline will: 1) Mix mic+system audio with adaptive buffering, 2) Send mixed to recording_sender,
         // 3) Apply VAD and send speech segments to transcription
+        // Echo cancellation needs the system stream as its far-end reference.
+        let echo_canceller = super::echo_cancel::canceller_for_recording(sys_name != "No System Audio", 48000);
+        self.recording_saver.set_echo_cancellation(echo_canceller.is_some());
         let saver = &mut self.recording_saver;
         if let Err(error) = self.pipeline_manager.start(
             self.state.clone(),
@@ -122,6 +125,7 @@ impl RecordingManager {
             sys_name.clone(),
             sys_kind,
             level_sender, // Live per-source level meter for the frontend visualizer
+            echo_canceller,
         ) {
             self.state.stop_recording();
             self.state.cleanup();

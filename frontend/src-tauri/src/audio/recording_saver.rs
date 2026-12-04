@@ -53,6 +53,10 @@ pub struct MeetingMetadata {
     pub transcript_file: String,
     pub sample_rate: u32,
     pub status: String,  // "recording", "completed", "error"
+    /// Whether the mic track was processed by echo cancellation for the live transcript.
+    /// The saved mic track itself is always raw. `None` for recordings that predate the flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_cancellation: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +82,7 @@ pub struct RecordingSaver {
     chunk_receiver: Option<mpsc::UnboundedReceiver<AudioChunk>>,
     is_saving: Arc<Mutex<bool>>,
     accumulation_handle: Option<tokio::task::JoinHandle<()>>,
+    echo_cancellation: bool,
 }
 
 impl RecordingSaver {
@@ -94,6 +99,7 @@ impl RecordingSaver {
             chunk_receiver: None,
             is_saving: Arc::new(Mutex::new(false)),
             accumulation_handle: None,
+            echo_cancellation: false,
         }
     }
 
@@ -104,6 +110,11 @@ impl RecordingSaver {
 
     pub fn set_recordings_folder(&mut self, path: PathBuf) {
         self.recordings_folder = Some(path);
+    }
+
+    /// Must be called before `start_accumulation`, which writes the initial metadata.json.
+    pub fn set_echo_cancellation(&mut self, active: bool) {
+        self.echo_cancellation = active;
     }
 
     /// Set device information in metadata
@@ -299,6 +310,7 @@ impl RecordingSaver {
             transcript_file: "transcripts.json".to_string(),
             sample_rate: 48000,
             status: "recording".to_string(),
+            echo_cancellation: Some(self.echo_cancellation),
         };
 
         // Write initial metadata.json
@@ -606,5 +618,30 @@ mod tests {
         saver.set_meeting_name(Some("Test meeting".to_string()));
 
         assert!(saver.start_accumulation(true).is_err());
+    }
+
+    #[tokio::test]
+    async fn metadata_records_echo_cancellation_flag() {
+        for active in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut saver = RecordingSaver::new();
+            saver.set_recordings_folder(temp.path().to_path_buf());
+            saver.set_meeting_name(Some("Echo meeting".to_string()));
+            saver.set_echo_cancellation(active);
+            saver.start_accumulation(false).unwrap();
+            let json = std::fs::read_to_string(saver.meeting_folder.as_ref().unwrap().join("metadata.json")).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value["echo_cancellation"], serde_json::Value::Bool(active));
+        }
+    }
+
+    #[test]
+    fn metadata_without_flag_deserializes() {
+        let json = r#"{"version":"1.0","meeting_id":null,"meeting_name":null,"created_at":"x",
+            "completed_at":null,"duration_seconds":null,
+            "devices":{"microphone":null,"system_audio":null},"audio_file":"","transcript_file":"t.json",
+            "sample_rate":48000,"status":"completed"}"#;
+        let metadata: MeetingMetadata = serde_json::from_str(json).unwrap();
+        assert_eq!(metadata.echo_cancellation, None);
     }
 }

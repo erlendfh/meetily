@@ -28,6 +28,7 @@
 //! meeting contains and correspondingly reduces transcription cost.
 
 use super::batch_processor::AudioMetricsBatcher;
+use super::echo_cancel::EchoCanceller;
 use crate::batch_audio_metric;
 use anyhow::Result;
 use log::{debug, error, info, warn};
@@ -1167,6 +1168,13 @@ pub struct AudioPipeline {
     system_limiter_hit_since_emit: bool,
     last_mic_input: std::time::Instant,
     last_system_input: std::time::Instant,
+    /// Owned by this pipeline task. Cleans only the copy of the mic window that feeds the mic
+    /// VAD/transcription; saved tracks stay raw. State persists across mixer discontinuities
+    /// and timeline resets so convergence is not lost.
+    echo_canceller: Option<EchoCanceller>,
+    /// Mic samples processed by the canceller (pipeline time, not wall time) for the health log.
+    echo_samples_processed: u64,
+    echo_samples_at_last_log: u64,
 }
 
 impl AudioPipeline {
@@ -1255,6 +1263,9 @@ impl AudioPipeline {
             system_limiter_hit_since_emit: false,
             last_mic_input: std::time::Instant::now(),
             last_system_input: std::time::Instant::now(),
+            echo_canceller: None,
+            echo_samples_processed: 0,
+            echo_samples_at_last_log: 0,
         })
     }
 
@@ -1284,6 +1295,25 @@ impl AudioPipeline {
                 &mut self.chunk_id_counter,
             );
         }
+    }
+
+    /// Mic window as the live transcription should see it: echo-cancelled against the matching
+    /// system window when a canceller exists, otherwise the input unchanged. Both slices span
+    /// the same wall-clock window, which AEC3 needs to estimate the acoustic delay.
+    fn mic_for_vad<'a>(&mut self, mic: &'a [f32], sys: &[f32]) -> std::borrow::Cow<'a, [f32]> {
+        let Some(canceller) = self.echo_canceller.as_mut() else {
+            return std::borrow::Cow::Borrowed(mic);
+        };
+        let cleaned = canceller.process(mic, sys);
+        self.echo_samples_processed += mic.len() as u64;
+        let interval = 60 * self.sample_rate as u64;
+        if self.echo_samples_processed - self.echo_samples_at_last_log >= interval {
+            self.echo_samples_at_last_log = self.echo_samples_processed;
+            let stats = canceller.stats();
+            // erle_db is AEC3's own estimate, which under-reports on some signals.
+            info!("Echo cancellation: AEC3 erle estimate={:?}dB delay={:?}ms", stats.erle_db, stats.delay_ms);
+        }
+        std::borrow::Cow::Owned(cleaned)
     }
 
     /// Run VAD on one source and enqueue any finished speech segments for Whisper.
@@ -1510,9 +1540,10 @@ impl AudioPipeline {
                             // separate sample streams + VAD state — so when both
                             // sides talk at once neither is soft-limited into the
                             // other before Whisper, and device_type is exact.
+                            let mic_clean = self.mic_for_vad(&mic_window, &sys_window).into_owned();
                             Self::emit_source_speech(
                                 &mut self.mic_vad,
-                                &mic_window,
+                                &mic_clean,
                                 DeviceType::Microphone,
                                 &self.transcription_sender,
                                 &mut self.chunk_id_counter,
@@ -1591,9 +1622,10 @@ impl AudioPipeline {
         );
 
         while let Some((mic_window, sys_window)) = self.ring_buffer.extract_remaining() {
+            let mic_clean = self.mic_for_vad(&mic_window, &sys_window).into_owned();
             Self::emit_source_speech(
                 &mut self.mic_vad,
-                &mic_window,
+                &mic_clean,
                 DeviceType::Microphone,
                 &self.transcription_sender,
                 &mut self.chunk_id_counter,
@@ -1703,6 +1735,7 @@ impl AudioPipelineManager {
         system_device_name: String,
         system_device_kind: super::device_detection::InputDeviceKind,
         level_sender: Option<mpsc::UnboundedSender<AudioLevels>>,
+        echo_canceller: Option<EchoCanceller>,
     ) -> Result<()>
     where F: FnOnce() -> Result<mpsc::UnboundedSender<AudioChunk>> {
         // Log device information for adaptive buffering
@@ -1740,6 +1773,7 @@ impl AudioPipelineManager {
 
         // Connect live level meter output (mic + system) for the frontend visualizer
         pipeline.level_sender = level_sender;
+        pipeline.echo_canceller = echo_canceller;
 
         let handle = tokio::spawn(async move { pipeline.run().await });
 
@@ -1864,6 +1898,71 @@ mod ring_buffer_tests {
         }
         assert_eq!(mic, [vec![0.1; 960], vec![0.3; 960]].concat());
         assert_eq!(sys, [vec![0.2; 960], vec![0.4; 960]].concat());
+    }
+
+    fn test_pipeline(
+        rx: mpsc::UnboundedReceiver<AudioChunk>,
+        speech: mpsc::UnboundedSender<AudioChunk>,
+    ) -> AudioPipeline {
+        AudioPipeline::new(rx, speech, RecordingState::new(), 1000, 48_000,
+            "mic".into(), super::super::device_detection::InputDeviceKind::Unknown,
+            "system".into(), super::super::device_detection::InputDeviceKind::Unknown).unwrap()
+    }
+
+    #[tokio::test]
+    async fn mic_for_vad_without_canceller_is_identity() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (speech, _speech_rx) = mpsc::unbounded_channel();
+        let mut pipeline = test_pipeline(rx, speech);
+        let mic = vec![0.25_f32; 2400];
+        let sys = vec![0.5_f32; 2400];
+        let out = pipeline.mic_for_vad(&mic, &sys);
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*out, &mic[..]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn mic_for_vad_with_canceller_preserves_length() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let (speech, _speech_rx) = mpsc::unbounded_channel();
+        let mut pipeline = test_pipeline(rx, speech);
+        pipeline.echo_canceller = Some(crate::audio::echo_cancel::EchoCanceller::new(48_000).unwrap());
+        for len in [2400, 1000] {
+            let (mic, sys) = (vec![0.1_f32; len], vec![0.2_f32; len]);
+            let out = pipeline.mic_for_vad(&mic, &sys);
+            assert_eq!(out.len(), len);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn saved_mic_track_is_raw_with_echo_cancellation() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (speech, _speech_rx) = mpsc::unbounded_channel();
+        let (tracks, mut tracks_rx) = mpsc::unbounded_channel();
+        let mut pipeline = test_pipeline(rx, speech);
+        pipeline.recording_sender_for_mixed = Some(tracks);
+        pipeline.echo_canceller = Some(crate::audio::echo_cancel::EchoCanceller::new(48_000).unwrap());
+        // Whole 50 ms windows (2400 samples); mic is the system signal delayed by 480 samples.
+        let system: Vec<f32> = (0..2400 * 20).map(|i| ((i * 7919 % 2003) as f32 / 1001.5 - 1.0) * 0.3).collect();
+        let mut mic = vec![0.0_f32; 480];
+        mic.extend(system.iter().map(|v| v * 0.5));
+        mic.truncate(system.len());
+        for (index, (m, s)) in mic.chunks(2400).zip(system.chunks(2400)).enumerate() {
+            let timestamp = index as f64 * 0.05;
+            tx.send(AudioChunk { data: m.to_vec(), sample_rate: 48_000, timestamp,
+                chunk_id: index as u64 * 2, device_type: DeviceType::Microphone }).unwrap();
+            tx.send(AudioChunk { data: s.to_vec(), sample_rate: 48_000, timestamp,
+                chunk_id: index as u64 * 2 + 1, device_type: DeviceType::System }).unwrap();
+        }
+        drop(tx);
+        pipeline.run().await.unwrap();
+        let mut recorded = Vec::new();
+        while let Some(chunk) = tracks_rx.recv().await {
+            if matches!(chunk.device_type, DeviceType::Microphone) { recorded.extend(chunk.data); }
+        }
+        assert_eq!(recorded, mic);
     }
 
     #[test]

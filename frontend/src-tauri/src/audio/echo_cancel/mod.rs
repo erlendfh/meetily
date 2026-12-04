@@ -89,6 +89,22 @@ impl EchoCanceller {
     }
 }
 
+/// Builds the canceller for one recording, or `None` when the lab switch is off or there is no
+/// system audio to use as the far-end reference. Construction failure (unsupported rate or
+/// platform) degrades to no cancellation rather than failing the recording.
+pub fn canceller_for_recording(system_enabled: bool, sample_rate: u32) -> Option<EchoCanceller> {
+    if !labs::enabled() || !system_enabled {
+        return None;
+    }
+    match EchoCanceller::new(sample_rate) {
+        Ok(canceller) => Some(canceller),
+        Err(error) => {
+            log::warn!("Echo cancellation unavailable, recording without it: {}", error);
+            None
+        }
+    }
+}
+
 // The canceller moves into a tokio-spawned pipeline, so it must stay `Send` on every platform.
 const _: fn() = || {
     fn assert_send<T: Send>() {}
@@ -345,5 +361,21 @@ mod tests {
             assert!(erle >= 9.0, "clip {id}: ERLE {erle:.1} dB");
             assert!(best >= -15.0, "clip {id}: retention {best:.1} dB");
         }
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+
+    #[test]
+    fn no_canceller_without_system_audio() {
+        let previous = labs::enabled();
+        labs::set_for_test(true);
+        let without_system = canceller_for_recording(false, 48_000).is_none();
+        let unsupported_rate = canceller_for_recording(true, 44_100).is_none();
+        labs::set_for_test(previous);
+        assert!(without_system);
+        assert!(unsupported_rate);
     }
 }

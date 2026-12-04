@@ -34,3 +34,7 @@ pub fn set_echo_cancellation_enabled(value: bool) -> Result<(), String> {
     if value && !cfg!(target_os = "macos") { return Err("Echo cancellation is macOS-only for now".into()); }
     save(value)
 }
+
+/// Test-only: sets the cached value without touching the settings file.
+#[cfg(test)]
+pub(crate) fn set_for_test(value: bool) { flag().store(value, Ordering::Relaxed); }
