@@ -30,6 +30,8 @@ used:
   combines or removes their voice.
 - Whisper silence guard and Parakeet GPU: tagged on the engine they change in
   Settings > Transcription.
+- Echo cancellation (macOS only, off by default): a switch in Settings > Labs
+  that takes effect at the next recording. See "Echo cancellation" below.
 - Clean transcript: a Clean/Verbatim switch in the meeting player. With Labs
   off the transcript still hides simple fillers, as before.
 
@@ -141,6 +143,61 @@ setting is enabled; export paths continue to use the saved raw text. The clean
 version is derived at use time, so it does not suppress acoustic tokens,
 alter words in other languages, or claim a second timestamp track. More
 aggressive phrase removal and LLM rewriting would risk changing meaning.
+
+## Echo cancellation
+
+Status: implemented and unit-tested. Not qualified on real meetings. Not
+installed or published as a release. Design and measurements:
+`docs/superpowers/specs/2026-12-04-echo-cancellation-design.md` (tracks
+erlendfh/meetily#3).
+
+Without headphones the microphone hears remote participants through the
+speakers, so the mic track repeats their words. The Labs switch removes that
+echo from the microphone before it is transcribed.
+
+Data flow:
+
+- Live: `audio/pipeline.rs` runs `EchoCanceller` (WebRTC AEC3 through
+  `webrtc-audio-processing` 2.1, `audio/echo_cancel/mod.rs`) on each aligned mic
+  window with the matching system window as far end, between `extract_window`
+  and mic VAD (`mic_for_vad`; no copy when off). The saved `mic.mp4`,
+  `system.mp4` and mixed track stay raw. A health line is logged every 60 s of
+  pipeline time. `metadata.json` gets `"echo_cancellation"` when recording
+  starts (`recording_saver.rs`, `recording_manager.rs`). The canceller exists
+  only when system audio is recorded (`canceller_for_recording`).
+- Post call: `audio/echo_cancel/offline.rs` (`meeting_echo_cancellation`,
+  `cancel_echo_samples`, `write_cleaned_mic_wav`) rebuilds a cleaned mic from
+  the raw tracks into a temp WAV. Identify Speakers (dual-track branch) and
+  Learn voice follow the meeting's recorded flag, not the current setting.
+  Retranscription follows the current setting and rewrites the flag. Details
+  and failure rules: [LOCAL_MULTI_SPEAKER.md](LOCAL_MULTI_SPEAKER.md).
+- Settings: `audio/echo_cancel/labs.rs` (`get/set_echo_cancellation_enabled`),
+  `labsFeatureVisible` in `frontend/src/lib/labs.ts`, row in `LabsSettings.tsx`.
+  The switch is shown on macOS only; other platforms get a stub canceller.
+
+Tests: `cargo test -p meetily --lib echo_cancel` (delayed filtered echo
+cancelled, local speech kept in double talk, zero reference passes through,
+partial tail, unsupported rate, offline flag parsing and round trip), plus
+`pipeline` and `retranscription` filters; Bun `tests/labs-echo-cancellation.test.ts`.
+The ignored `aec_challenge_double_talk_clips` test runs real speech from the
+Microsoft AEC-Challenge synthetic clips (set `AEC_CHALLENGE_DIR`; clips are not
+committed). Measured: ERLE 11.1 to 33.3 dB and near-end retention -2.5 to
+-6.9 dB on those clips; synthetic harmonic double talk lost 13.4 dB, under the
+15 dB bound. These are clips, not meetings.
+
+Remaining limits:
+
+- Muting system audio re-admits echo: the canceller then runs on a zero
+  reference while the speakers may still play.
+- Windows is not offered.
+- Real-meeting qualification is pending: laptop speakers versus headphones,
+  and Identify Speakers enrollment on an echo-only meeting.
+- Quiet words over a remote talker can be attenuated (6 to 13 dB measured on
+  the challenge clips).
+- Meetings recorded with the switch off are never cleaned after the fact by
+  Identify Speakers or Learn voice; only retranscription applies the current
+  setting.
+- Building on macOS needs meson (see DEVELOPMENT_MAP.md).
 
 ## Verification and release status
 

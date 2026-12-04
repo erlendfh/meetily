@@ -1,6 +1,6 @@
 # Echo cancellation for the microphone track — design
 
-Status: design, 2026-12-04. Tracks erlendfh/meetily#3. Not implemented.
+Status: implemented and unit-tested (2026-12-04). Not qualified on real meetings. Not released. Tracks erlendfh/meetily#3.
 
 ## Problem
 

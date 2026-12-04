@@ -119,6 +119,8 @@ recording_commands.rs: start command
   -> initialize selected live diarizer before capture (blocking work off Tokio)
   -> recording_manager.rs: devices + recording state + capture/pipeline
      -> pipeline.rs: align microphone and system audio into windows
+        -> echo cancellation (Labs switch, macOS): clean each aligned mic window
+           against the same system window before mic VAD; saved tracks stay raw
         -> separate VAD processors for microphone and system
            -> vad.rs: resample to 16 kHz
               -> continuous observer BEFORE silence removal
@@ -212,6 +214,13 @@ Tables, columns, owners and migration rules are in
 
 Summary-generated title ownership, placeholder rejection and completion refresh
 are documented in [SUMMARY_GENERATED_TITLES.md](SUMMARY_GENERATED_TITLES.md).
+
+Post-call mic source: for a meeting whose `metadata.json` has
+`"echo_cancellation": true`, Identify Speakers and Learn voice rebuild a cleaned mic
+offline (`audio/echo_cancel/offline.rs`) instead of reading `mic.mp4` directly;
+retranscription follows the current Labs setting and rewrites the flag. Data flow,
+interfaces and limits: "Echo cancellation" in
+[LABS_MACWHISPER_FEATURES.md](LABS_MACWHISPER_FEATURES.md).
 
 `diarization/mod.rs` owns persisted engine settings and offline command dispatch.
 Nemotron is Auto-detect only; manual counts belong to Pyannote. Rerunning speaker
@@ -542,3 +551,14 @@ Development labels 0.2.18–0.2.20 in historical notes were consolidated into th
 0.2.17 candidate after checking GitHub's published 0.2.16. Re-check the actual
 release state before future version work; do not treat this historical statement
 as a permanently current release number.
+
+### Echo cancellation: build prerequisite and tests
+
+The `webrtc-audio-processing` crate (`bundled`, macOS only) builds with meson, so
+`meson` must be on `PATH` for any macOS `cargo build/test`. CI installs it
+(`brew install meson`) in `build-macos.yml`, `build.yml` and `build-devtest.yml`;
+locally use `brew install meson` or a git-ignored venv under `.build-tools/`.
+Native tests, from `frontend/src-tauri`: `cargo test -p meetily --lib echo_cancel`,
+and the same with `pipeline` and `retranscription` as filters. Frontend, in its own
+Bun process: `tests/labs-echo-cancellation.test.ts` (and `tests/labs.test.ts`
+separately). Feature note: [LABS_MACWHISPER_FEATURES.md](LABS_MACWHISPER_FEATURES.md).
