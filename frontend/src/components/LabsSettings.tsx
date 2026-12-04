@@ -91,8 +91,9 @@ const GROUPS: Array<{ title: string; features: Feature[] }> = [
         icon: AudioLines,
         title: 'Echo cancellation',
         description:
-          "Remove the call's audio from your microphone before it is transcribed, so people heard through your speakers are not transcribed twice. Your saved recording is not changed. Takes effect from the next recording.",
-        where: 'Applies to new recordings, Identify speakers and retranscription.',
+          "Remove the call's audio from your microphone before it is transcribed, so people heard through your speakers are not transcribed twice. Your saved recording is not changed.",
+        where:
+          'New recordings use it from their start, and retranscription uses the current setting. Identify speakers and Learn voice use the cleaned microphone for meetings recorded with it on.',
         macOnly: true,
       },
     ],

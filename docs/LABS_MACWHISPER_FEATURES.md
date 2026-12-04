@@ -181,9 +181,11 @@ partial tail, unsupported rate, offline flag parsing and round trip), plus
 `pipeline` and `retranscription` filters; Bun `tests/labs-echo-cancellation.test.ts`.
 The ignored `aec_challenge_double_talk_clips` test runs real speech from the
 Microsoft AEC-Challenge synthetic clips (set `AEC_CHALLENGE_DIR`; clips are not
-committed). Measured: ERLE 11.1 to 33.3 dB and near-end retention -2.5 to
--6.9 dB on those clips; synthetic harmonic double talk lost 13.4 dB, under the
-15 dB bound. These are clips, not meetings.
+committed). Measured by that Rust test (best-lag projection): ERLE 11.1 to
+33.3 dB and near-end retention -2.5 to -6.9 dB. An earlier Python spike with
+livekit's AEC3 on the same clips measured double-talk near-end retention of
+-5.6 to -13.4 dB and echo reduction of 9 to 32 dB. The synthetic harmonic test
+stays under its 15 dB bound. These are clips, not meetings.
 
 Remaining limits:
 
@@ -192,8 +194,20 @@ Remaining limits:
 - Windows is not offered.
 - Real-meeting qualification is pending: laptop speakers versus headphones,
   and Identify Speakers enrollment on an echo-only meeting.
-- Quiet words over a remote talker can be attenuated (6 to 13 dB measured on
-  the challenge clips).
+- Quiet words over a remote talker can be attenuated (see the measurements
+  above; they are clips, not meetings).
+- Retranscription cleans the mic only when both `mic.mp4` and `system.mp4`
+  exist, rewrites the flag to whether it actually cleaned, and aborts with rows
+  untouched if echo cancellation fails.
+- The health log's AEC3 erle and delay estimates are rough indicators: a
+  synthetic 63.9 dB cancellation read 0.18 dB erle, and 16 ms against an
+  injected 60 ms delay.
+- Qualification check: echo leakage during loud passages with system gain at
+  1.0 and above. The far-end reference is taken after `apply_system_gain`,
+  whose limiter scales whole chunks.
+- Qualification check: try AEC3 with its high-pass filter enabled and compare.
+- The Windows build and `verify-windows-release.mjs` have not been run for this
+  branch.
 - Meetings recorded with the switch off are never cleaned after the fact by
   Identify Speakers or Learn voice; only retranscription applies the current
   setting.
