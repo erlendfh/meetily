@@ -558,6 +558,15 @@ The `webrtc-audio-processing` crate (`bundled`, macOS only) builds with meson, s
 `meson` must be on `PATH` for any macOS `cargo build/test`. CI installs it
 (`brew install meson`) in `build-macos.yml`, `build.yml` and `build-devtest.yml`;
 locally use `brew install meson` or a git-ignored venv under `.build-tools/`.
+Its abseil must be the pinned meson subproject, linked statically: the crate and meson
+both ask pkg-config for `absl_*`, and with Homebrew abseil installed they link
+`/opt/homebrew/.../libabsl_*.dylib`, which dyld rejects in the signed app (crash at
+launch; unsigned test binaries still pass). `.cargo/config.toml` sets `PKG_CONFIG` to
+`scripts/pkg-config-without-abseil.sh`, which hides only `absl_*`. The first build
+downloads abseil 20240722.0 (hash-pinned) from github.com; meson's downloader fails
+behind the agent sandbox proxy, so build outside it. `frontend/scripts/assert-macos-system-dylibs.sh`
+fails the local DMG script and the CI bundle check if any executable loads a library
+from outside macOS or the bundle.
 Native tests, from `frontend/src-tauri`: `cargo test -p meetily --lib echo_cancel`,
 and the same with `pipeline` and `retranscription` as filters. Frontend, in its own
 Bun process: `tests/labs-echo-cancellation.test.ts` (and `tests/labs.test.ts`

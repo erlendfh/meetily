@@ -229,6 +229,7 @@ jobs:
           fi
           file "$APP_BINARY" | grep -q "arm64"
           assert_macos_compatible "$APP_BINARY"
+          bash frontend/scripts/assert-macos-system-dylibs.sh "$APP_PATH"/Contents/MacOS/*
 
           # Exercise the shipped helper entry point, not just the test harness.
           # This checks a read-only permission query; it cannot grant capture.
