@@ -105,8 +105,7 @@
         "icon": [
             "icons/icon.png",
             "icons/icon.icns",
-            "icons/icon.ico",
-            "icons/icon.icon"
+            "icons/icon.ico"
         ],
         "resources": [
             "templates/*.json",

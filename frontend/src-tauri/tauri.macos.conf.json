@@ -4,6 +4,11 @@
             "dmg"
         ],
         "createUpdaterArtifacts": false,
+        "icon": [
+            "icons/icon.png",
+            "icons/icon.icns",
+            "icons/Assets.car"
+        ],
         "resources": [
             "templates/*.json",
             "resources/diarization/*"
