@@ -391,7 +391,7 @@ jobs:
           codesign --verify --deep --strict "$INSTALLED_APP"
 
           mkdir -p dist
-          OUTPUT_DMG="dist/Meetily-Actually-Free_${VERSION}_aarch64.dmg"
+          OUTPUT_DMG="dist/Meetily-Norwegian_${VERSION}_aarch64.dmg"
           cp "$DMG_PATH" "$OUTPUT_DMG"
           (
             cd dist
@@ -420,7 +420,7 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: meetily-actually-free-${{ steps.release.outputs.version }}-macos-aarch64
+          name: meetily-norwegian-${{ steps.release.outputs.version }}-macos-aarch64
           path: |
             dist/*.dmg
             dist/SHA256SUMS-macos.txt

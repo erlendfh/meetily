@@ -44,8 +44,8 @@ jobs:
           test "$(jq -r .immutable <<< "$RELEASE_JSON")" = "true"
 
           VERSION=${RELEASE_TAG#v}
-          SETUP="Meetily-ActuallyFree-${VERSION}-x64-universal-setup.exe"
-          UPDATER="Meetily-ActuallyFree-${VERSION}-x64-universal-updater.exe"
+          SETUP="Meetily-Norwegian-${VERSION}-x64-universal-setup.exe"
+          UPDATER="Meetily-Norwegian-${VERSION}-x64-universal-updater.exe"
           mkdir -p release
           gh release download "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \

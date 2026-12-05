@@ -1,6 +1,6 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-    "productName": "Meetily - Actually Free",
+    "productName": "Meetily - Norwegian",
     "version": "0.2.24",
     "identifier": "com.meetily.ai",
     "build": {
@@ -12,7 +12,7 @@
     "app": {
         "windows": [
             {
-                "title": "Meetily - Actually Free",
+                "title": "Meetily - Norwegian",
                 "url": "/",
                 "width": 1280,
                 "height": 760,
@@ -145,7 +145,7 @@
         "updater": {
             "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc1MjA0M0FCMkRCNzM2QUIKUldTck5yY3RxME1nZFZmNTlaSFpLYVYxelh1RFp6cE9lOFZ2VkE0VlFXdThWUzRUK091c2ZQQ3AK",
             "endpoints": [
-                "https://github.com/TylerBuza/Meetily-ActuallyFree/releases/latest/download/latest.json"
+                "https://github.com/erlendfh/meetily/releases/latest/download/latest.json"
             ]
         }
     }

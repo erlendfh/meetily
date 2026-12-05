@@ -739,10 +739,14 @@ briefly report an older value during phase transitions. The key is unique per ru
 the engine exits. Closing
 is blocked once installation starts because externally terminating NSIS can
 leave a partial installation. The wrapper also restores the previously
-registered install path from `HKCU\Software\meetily\Meetily - Actually Free`
+registered install path from `HKCU\Software\meetily\Meetily - Norwegian`
 before offering the default. Fresh installs default to
-`%LOCALAPPDATA%\Meetily-ActuallyFree` (no spaces); do not derive the folder from
+`%LOCALAPPDATA%\Meetily-Norwegian` (no spaces); do not derive the folder from
 the display product name, which intentionally contains spaces.
+Because the product name, registry key and install folder all changed in the
+Norwegian rebrand, this build installs side by side with an existing Meetily –
+Actually Free install instead of upgrading it. The bundle identifier
+(`com.meetily.ai`) is unchanged, so both share app data and macOS permissions.
 
 Backend selection still belongs to `installer-hooks.nsh`; do not reimplement it
 in the bootstrapper. The universal package stages three app executables and the
@@ -779,7 +783,7 @@ Khronos ICD scan remains only for packages missing the probe. The helper is
 installer-only and is removed with the staged variants after selection.
 
 The raw engine detects `/UPDATE` before its install-files page is shown. Update
-mode must use updater-specific chrome and language (`Meetily - Actually Free
+mode must use updater-specific chrome and language (`Meetily - Norwegian
 Updater`, `Updating Meetily`, and `Updating app files`) rather than exposing the
 setup wording. Keep the verbose NSIS extraction log collapsed, preserve the
 stock MUI header font metrics so title/subtitle rectangles do not overlap at

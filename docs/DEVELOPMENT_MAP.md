@@ -440,7 +440,7 @@ gating, quiet-speech and meeting-scoped speaker-edit recovery corrections.
 
 ### Home meeting library
 
-`components/Sidebar/index.tsx` renders the text-only **Meetily · Actually Free**
+`components/Sidebar/index.tsx` renders the text-only **Meetily · Norwegian**
 wordmark, with the original blue/soft-blue colors on one line. It opens About;
 the adjacent collapse control remains separate. The 16px wordmark was visually
 checked in browser preview at the default 256px rail width (no clipping or

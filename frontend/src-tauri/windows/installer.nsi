@@ -100,7 +100,7 @@ Var MeetilyInstallProgress
 Var MeetilyDisplayedProgress
 
 Name "${PRODUCTNAME}"
-BrandingText "Meetily - Actually Free"
+BrandingText "Meetily - Norwegian"
 OutFile "${OUTFILE}"
 
 ; We don't actually use this value as default install path,
@@ -185,7 +185,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !endif
 
 ; ---------------------------------------------------------------------------
-; Meetily - Actually Free — full custom dark chrome (not stock Wizard97)
+; Meetily - Norwegian — full custom dark chrome (not stock Wizard97)
 ; Tokens: bg #0A0C10  surface #12151C  text #E6EBF5  muted #A8B3C7  teal #2DD4BF
 ; ---------------------------------------------------------------------------
 !define MUI_BGCOLOR 0A0C10
@@ -419,7 +419,7 @@ Function MeetilyDarkenInstFiles
   FindWindow $R0 "#32770" "" $HWNDPARENT
 
   ${If} $UpdateMode = 1
-    SendMessage $HWNDPARENT ${WM_SETTEXT} 0 "STR:Meetily - Actually Free Updater"
+    SendMessage $HWNDPARENT ${WM_SETTEXT} 0 "STR:Meetily - Norwegian Updater"
     !insertmacro MUI_HEADER_TEXT "Updating Meetily" "Updating app files and refreshing local AI runtimes..."
     GetDlgItem $R1 $HWNDPARENT 1028
     SendMessage $R1 ${WM_SETTEXT} 0 "STR:Meetily updater  ·  local AI meetings"
@@ -1008,7 +1008,7 @@ Function .onInit
         StrCpy $INSTDIR "$PROGRAMFILES\${PRODUCTNAME}"
       ${EndIf}
     !else if "${INSTALLMODE}" == "currentUser"
-      StrCpy $INSTDIR "$LOCALAPPDATA\Meetily-ActuallyFree"
+      StrCpy $INSTDIR "$LOCALAPPDATA\Meetily-Norwegian"
     !endif
 
     Call RestorePreviousInstallLocation

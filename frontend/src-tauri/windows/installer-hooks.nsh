@@ -1,4 +1,4 @@
-; Meetily - Actually Free — NSIS installer dependency hooks
+; Meetily - Norwegian — NSIS installer dependency hooks
 ; Tauri copies bundle.resources flat under $INSTDIR (e.g. $INSTDIR\runtime-deps\).
 ; The NSIS stub is 32-bit: use Sysnative / disable WOW64 redirection for 64-bit tools.
 
@@ -365,7 +365,7 @@ Var MeetilyCudaNotice
 !macro NSIS_HOOK_PREINSTALL
   SetDetailsPrint both
   DetailPrint "────────────────────────────────────────"
-  DetailPrint " Meetily - Actually Free"
+  DetailPrint " Meetily - Norwegian"
   ${If} $UpdateMode == 1
     DetailPrint " Updating app files…"
   ${Else}

@@ -87,19 +87,19 @@ Add-SummaryLine ''
 
 Write-Host 'Locating Meetily installation and data...' -ForegroundColor Cyan
 $exeCandidates = [System.Collections.Generic.List[string]]::new()
-Add-ExistingPath $exeCandidates (Join-Path $env:LOCALAPPDATA 'Meetily-ActuallyFree\meetily.exe')
-Add-ExistingPath $exeCandidates (Join-Path $env:ProgramFiles 'Meetily-ActuallyFree\meetily.exe')
+Add-ExistingPath $exeCandidates (Join-Path $env:LOCALAPPDATA 'Meetily-Norwegian\meetily.exe')
+Add-ExistingPath $exeCandidates (Join-Path $env:ProgramFiles 'Meetily-Norwegian\meetily.exe')
 if (${env:ProgramFiles(x86)}) {
-  Add-ExistingPath $exeCandidates (Join-Path ${env:ProgramFiles(x86)} 'Meetily-ActuallyFree\meetily.exe')
+  Add-ExistingPath $exeCandidates (Join-Path ${env:ProgramFiles(x86)} 'Meetily-Norwegian\meetily.exe')
 }
 
 Get-CimInstance Win32_Process -Filter "Name='meetily.exe'" -ErrorAction SilentlyContinue |
   ForEach-Object { Add-ExistingPath $exeCandidates $_.ExecutablePath }
 
 foreach ($keyPath in @(
-  'HKCU:\Software\meetily\Meetily - Actually Free',
-  'HKLM:\Software\meetily\Meetily - Actually Free',
-  'HKLM:\Software\WOW6432Node\meetily\Meetily - Actually Free'
+  'HKCU:\Software\meetily\Meetily - Norwegian',
+  'HKLM:\Software\meetily\Meetily - Norwegian',
+  'HKLM:\Software\WOW6432Node\meetily\Meetily - Norwegian'
 )) {
   try {
     if (Test-Path $keyPath) {

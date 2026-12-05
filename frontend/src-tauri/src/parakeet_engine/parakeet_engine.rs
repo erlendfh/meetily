@@ -692,7 +692,7 @@ impl ParakeetEngine {
 
         // Optimized HTTP client for large file downloads
         let client = reqwest::Client::builder()
-            .user_agent(concat!("Meetily-ActuallyFree/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Meetily-Norwegian/", env!("CARGO_PKG_VERSION")))
             .tcp_nodelay(true) // Disable Nagle's algorithm for better streaming
             .pool_max_idle_per_host(1) // Keep connection alive
             .timeout(Duration::from_secs(3600)) // 1 hour timeout for large files

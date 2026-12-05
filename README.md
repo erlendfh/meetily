@@ -1,10 +1,13 @@
-# Meetily – Actually Free
+# Meetily – Norwegian
 
-**Record meetings, transcribe them live, and turn the conversation into searchable notes and action items.** Meetily – Actually Free is a local-first desktop meeting assistant. It captures your microphone and computer audio directly, so no meeting bot needs to join the call. No app account, subscription, or license key is required.
+**Record meetings, transcribe them live, and turn the conversation into searchable notes and action items.** Meetily – Norwegian is a local-first desktop meeting assistant. It captures your microphone and computer audio directly, so no meeting bot needs to join the call. No app account, subscription, or license key is required.
 
-[Project website](https://tylerbuza.github.io/Meetily-ActuallyFree/) · [Release notes](https://github.com/TylerBuza/Meetily-ActuallyFree/releases) · [Report an issue](https://github.com/TylerBuza/Meetily-ActuallyFree/issues)
+[Release notes](https://github.com/erlendfh/meetily/releases) · [Report an issue](https://github.com/erlendfh/meetily/issues)
 
 ## Download
+
+Meetily – Norwegian has no published release yet. The links below are the upstream
+[Actually Free](https://github.com/TylerBuza/Meetily-ActuallyFree) builds this fork is based on.
 
 | Platform | Download | Choose this file |
 | --- | --- | --- |
@@ -48,4 +51,4 @@ Change where audio is saved under **Settings → Recording → Save Location**. 
 
 The desktop app uses Tauri 2, Rust, and React/Next.js. Start with the [development map](docs/DEVELOPMENT_MAP.md) and [contributor guide](AGENTS.md). Platform references: [Windows builds](frontend/scripts/build-universal-windows.ps1) · [macOS builds](.github/workflows/MACOS_RELEASE.md) · [Linux source and build guide](https://github.com/TylerBuza/Meetily-ActuallyFree/blob/feat/linux-support/docs/building_in_linux.md).
 
-Maintained by [Tyler Buza](https://github.com/TylerBuza). This independent, [MIT-licensed](LICENSE.md) fork builds on [Meetily by Zackriya Solutions](https://github.com/Zackriya-Solutions/meetily). The [release notes](https://github.com/TylerBuza/Meetily-ActuallyFree/releases) credit the contributors and reporters behind each update and link the upstream changes adapted here.
+Meetily – Norwegian is based on [Meetily – Actually Free](https://github.com/TylerBuza/Meetily-ActuallyFree) by [Tyler Buza](https://github.com/TylerBuza), an independent, [MIT-licensed](LICENSE.md) fork of [Meetily by Zackriya Solutions](https://github.com/Zackriya-Solutions/meetily). The [Actually Free release notes](https://github.com/TylerBuza/Meetily-ActuallyFree/releases) credit the contributors and reporters behind each update and link the upstream changes adapted here.
