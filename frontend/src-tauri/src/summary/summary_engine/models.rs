@@ -222,6 +222,75 @@ pub fn get_available_models() -> Vec<ModelDef> {
             sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
             description: "Fastest model. Runs on any hardware with ~1GB RAM. Good for quick summaries.".to_string(),
         },
+        // Gemma 3 12B - Larger stock Gemma for machines with more memory.
+        ModelDef {
+            name: "gemma3:12b".to_string(),
+            display_name: "Gemma 3 12B (High Quality)".to_string(),
+            gguf_file: "google_gemma-3-12b-it-Q4_K_M.gguf".to_string(),
+            template: "gemma3".to_string(),
+            download_url: "https://huggingface.co/bartowski/google_gemma-3-12b-it-GGUF/resolve/main/google_gemma-3-12b-it-Q4_K_M.gguf".to_string(),
+            size_mb: 6962,
+            size_bytes: 7_300_575_264,
+            context_size: 32768,
+            layer_count: 48,
+            sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
+            description: "Larger Gemma 3 model. Better summaries, requires ~9GB RAM.".to_string(),
+        },
+        // Borealis (National Library of Norway) is Gemma 3 instruct continued on
+        // Norwegian, so it shares the Gemma 3 chat template and sampling preset.
+        // Weights are under the NB-license (Apache 2.0 plus use restrictions).
+        ModelDef {
+            name: "borealis:1b".to_string(),
+            display_name: "Borealis 1B (Norwegian, Fast)".to_string(),
+            gguf_file: "borealis-1b-Q8_0.gguf".to_string(),
+            template: "gemma3".to_string(),
+            download_url: "https://huggingface.co/NbAiLab/borealis-1b-gguf/resolve/main/borealis-1b-Q8_0.gguf".to_string(),
+            size_mb: 1019,
+            size_bytes: 1_069_306_944,
+            context_size: 32768,
+            layer_count: 26,
+            sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
+            description: "Norwegian-tuned Gemma 3 1B (Bokmål and Nynorsk). Requires ~1.5GB RAM.".to_string(),
+        },
+        ModelDef {
+            name: "borealis:4b".to_string(),
+            display_name: "Borealis 4B (Norwegian)".to_string(),
+            gguf_file: "borealis-4b-Q4_K_M.gguf".to_string(),
+            template: "gemma3".to_string(),
+            download_url: "https://huggingface.co/NbAiLab/borealis-4b-gguf/resolve/main/borealis-4b-Q4_K_M.gguf".to_string(),
+            size_mb: 2374,
+            size_bytes: 2_489_894_560,
+            context_size: 32768,
+            layer_count: 34,
+            sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
+            description: "Norwegian-tuned Gemma 3 4B (Bokmål and Nynorsk). Requires ~3.5GB RAM.".to_string(),
+        },
+        ModelDef {
+            name: "borealis:12b".to_string(),
+            display_name: "Borealis 12B (Norwegian, High Quality)".to_string(),
+            gguf_file: "borealis-12b-Q4_K_M.gguf".to_string(),
+            template: "gemma3".to_string(),
+            download_url: "https://huggingface.co/NbAiLab/borealis-12b-gguf/resolve/main/borealis-12b-Q4_K_M.gguf".to_string(),
+            size_mb: 6962,
+            size_bytes: 7_300_778_912,
+            context_size: 32768,
+            layer_count: 48,
+            sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
+            description: "Norwegian-tuned Gemma 3 12B (Bokmål and Nynorsk). Requires ~9GB RAM.".to_string(),
+        },
+        ModelDef {
+            name: "borealis:27b".to_string(),
+            display_name: "Borealis 27B (Norwegian, Best Quality)".to_string(),
+            gguf_file: "borealis-27b-Q4_K_M.gguf".to_string(),
+            template: "gemma3".to_string(),
+            download_url: "https://huggingface.co/NbAiLab/borealis-27b-gguf/resolve/main/borealis-27b-Q4_K_M.gguf".to_string(),
+            size_mb: 15780,
+            size_bytes: 16_546_689_280,
+            context_size: 32768,
+            layer_count: 62,
+            sampling: SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]),
+            description: "Norwegian-tuned Gemma 3 27B (Bokmål and Nynorsk). Requires ~20GB RAM.".to_string(),
+        },
     ]
 }
 
@@ -398,6 +467,40 @@ mod tests {
         assert_eq!(gemma_4b.sampling.frequency_penalty, 0.0);
         assert_eq!(gemma_4b.sampling.repeat_penalty, 1.0);
         assert_eq!(gemma_4b.sampling.penalty_last_n, 0);
+    }
+
+    #[test]
+    fn gemma3_based_large_and_norwegian_models_are_registered() {
+        let expected = [
+            ("gemma3:12b", "bartowski/google_gemma-3-12b-it-GGUF", "google_gemma-3-12b-it-Q4_K_M.gguf", 7_300_575_264u64),
+            ("borealis:1b", "NbAiLab/borealis-1b-gguf", "borealis-1b-Q8_0.gguf", 1_069_306_944),
+            ("borealis:4b", "NbAiLab/borealis-4b-gguf", "borealis-4b-Q4_K_M.gguf", 2_489_894_560),
+            ("borealis:12b", "NbAiLab/borealis-12b-gguf", "borealis-12b-Q4_K_M.gguf", 7_300_778_912),
+            ("borealis:27b", "NbAiLab/borealis-27b-gguf", "borealis-27b-Q4_K_M.gguf", 16_546_689_280),
+        ];
+
+        for (name, repo, file, bytes) in expected {
+            let model = get_model_by_name(name).unwrap_or_else(|| panic!("{name} should exist"));
+            assert_eq!(model.gguf_file, file);
+            assert_eq!(
+                model.download_url,
+                format!("https://huggingface.co/{repo}/resolve/main/{file}")
+            );
+            assert_eq!(model.size_bytes, bytes);
+            assert_eq!(model.size_mb, bytes / (1024 * 1024));
+            assert_eq!(model.template, "gemma3");
+            assert_eq!(model.context_size, 32768);
+            assert_eq!(model.sampling, SamplingParams::gemma3_instruct(vec!["<end_of_turn>".to_string()]));
+        }
+    }
+
+    #[test]
+    fn model_names_and_files_are_unique() {
+        let models = get_available_models();
+        let names: std::collections::HashSet<_> = models.iter().map(|m| &m.name).collect();
+        let files: std::collections::HashSet<_> = models.iter().map(|m| &m.gguf_file).collect();
+        assert_eq!(names.len(), models.len());
+        assert_eq!(files.len(), models.len());
     }
 
     #[test]
