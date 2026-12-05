@@ -381,9 +381,10 @@ The universal Windows build script is
 variants; the runtime payload must match the one validated in tests. Validate with
 `node frontend/scripts/verify-windows-release.mjs`.
 App icons: `frontend/src-tauri/icon-source.png` (gridded) generates `icons/`;
-`icons/icon.icon` (from `icon-fullbleed-1024.png`) becomes `Assets.car` on macOS 26+
-and needs Xcode/actool 26+ on the build machine, else Tauri silently ships only the
-icns fallback. Regeneration steps are in ARCHITECTURE.md "Branding assets".
+`icons/icon.icon` (from `icon-fullbleed-1024.png`) is precompiled by hand into the
+checked-in `icons/Assets.car` (macOS 26+ icon, listed in `tauri.macos.conf.json`);
+Tauri's own in-build `actool` call fails. Regeneration steps are in ARCHITECTURE.md
+"Branding assets".
 For CPAL microphone/loopback format negotiation and the Windows setup backend
 handoff, including focused test commands and qualification limits, see
 [HARDWARE_SETUP_COMPATIBILITY.md](HARDWARE_SETUP_COMPATIBILITY.md).

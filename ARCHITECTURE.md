@@ -924,24 +924,43 @@ glass, specular, translucency and shadow disabled so macOS 26+ renders the art
 as designed.
 
 ```text
-icon-fullbleed-1024.png -> icons/icon.icon  -> Assets.car + CFBundleIconName (macOS 26+)
+icon-fullbleed-1024.png -> icons/icon.icon  -> (actool, by hand) icons/Assets.car
+                                               -> CFBundleIconName "Icon" (macOS 26+)
 icon-source.png (grid)  -> tauri icon       -> icns/ico/png set (macOS 14-15 fallback via
                                                CFBundleIconFile, Windows, Linux, Store)
                         -> public/logo*.png, public/icon_*.png, src/app/favicon.ico
 ```
 
-macOS 26+ "jails" icons that lack an Assets.car app icon onto a grey squircle,
-which is why `icons/icon.icon` is listed in `bundle.icon`. Tauri compiles it with
-`actool`; this needs Xcode 26+ on the build machine, otherwise Tauri logs a
-warning and silently ships only the icns fallback. Regenerate the platform set
-with `tauri icon src-tauri/icon-source.png` (run from `frontend/`), then resize
-the `public/` assets and `favicon.ico` from the same file with ImageMagick. If
-the art changes, replace `icons/icon.icon/Assets/fullbleed.png` too. Validate the
-package with `xcrun actool icons/icon.icon --compile <dir> --app-icon Icon
---include-all-app-icons --target-device mac --minimum-deployment-target 26.0
---platform macosx --output-partial-info-plist <dir>/p.plist` and check that
-`xcrun assetutil --info <dir>/Assets.car` lists "Icon Image" entries. The real
-Dock appearance is only verifiable in an installed `tauri build` bundle.
+macOS 26+ "jails" icons that lack an Assets.car app icon onto a grey squircle.
+The macOS icon list in `tauri.macos.conf.json` (it replaces the base
+`bundle.icon` array, so it repeats `icon.png`/`icon.icns`) therefore includes
+the precompiled `icons/Assets.car`; Tauri copies a `.car` entry verbatim and
+sets `CFBundleIconName` from its "Icon Image" asset. `icons/icon.icon` is the
+checked-in source only and is deliberately not listed: when Tauri 2.11 compiles
+a `.icon` itself, `actool` inside `tauri build` consistently fails with "Bad file
+descriptor" / "Failed to create a catalog from the Icon Studio document", while
+the identical command succeeds from a shell. Precompiling also keeps Xcode 26+
+off the build machines' requirements.
+
+Regenerate the platform set with `tauri icon src-tauri/icon-source.png` (run
+from `frontend/`), then resize the `public/` assets and `favicon.ico` from the
+same file with ImageMagick. If the art changes, replace
+`icons/icon.icon/Assets/fullbleed.png` and recompile the catalog (Xcode 26+;
+the directory must be named `Icon.icon` to match `--app-icon Icon`):
+
+```text
+cp -R icons/icon.icon <dir>/Icon.icon
+actool <dir>/Icon.icon --compile <dir>/out --app-icon Icon --include-all-app-icons \
+  --target-device mac --minimum-deployment-target 26.0 --platform macosx \
+  --output-partial-info-plist <dir>/out/p.plist
+cp <dir>/out/Assets.car icons/Assets.car
+```
+
+Check that `xcrun assetutil --info icons/Assets.car` lists an "Icon Image" named
+`Icon`. If `actool` reports "Bad file descriptor" from a shell too, stop the
+lingering `ibtoold` daemon (`pkill -x ibtoold`) and retry. The real Dock
+appearance is only verifiable in an installed `tauri build` bundle; check its
+`Contents/Resources/Assets.car` and `CFBundleIconName`.
 
 `tauri.conf.json` and `build-installer-bootstrapper.ps1` both reference the
 generated `icon.*` family. Do not introduce a second `app_icon.*` family: that
