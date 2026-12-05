@@ -140,8 +140,8 @@ void DrawChrome(HDC dc) {
   Text(dc, L"Meetily", {34, 3, 146, 45}, g_brand_font, 0x4b88f7);
   Text(dc, L"\u00b7", {122, 3, 138, 45}, g_brand_font, 0x3b6fb3,
        DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-  Text(dc, L"Actually Free", {138, 3, 338, 45}, g_brand_font, 0x3b6fb3);
-  Text(dc, L"Actually Free Fork made by Tyler Buza  |  buza.dev",
+  Text(dc, L"Norwegian", {138, 3, 338, 45}, g_brand_font, 0x3b6fb3);
+  Text(dc, L"Based on Actually Free by Tyler Buza  |  buza.dev",
        {390, 486, 736, 512}, g_small_font, 0x657a98,
        DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
 
@@ -365,7 +365,7 @@ std::wstring DefaultInstallDirectory() {
   wchar_t registered_path[32768];
   DWORD registered_size = sizeof(registered_path);
   if (RegGetValueW(HKEY_CURRENT_USER,
-                   L"Software\\meetily\\Meetily - Actually Free", nullptr,
+                   L"Software\\meetily\\Meetily - Norwegian", nullptr,
                    RRF_RT_REG_SZ, nullptr, registered_path, &registered_size) == ERROR_SUCCESS &&
       registered_path[0] != L'\0') {
     return registered_path;
@@ -375,9 +375,9 @@ std::wstring DefaultInstallDirectory() {
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local_app_data))) {
     std::filesystem::path path(local_app_data);
     CoTaskMemFree(local_app_data);
-    return (path / L"Meetily-ActuallyFree").wstring();
+    return (path / L"Meetily-Norwegian").wstring();
   }
-  return L"C:\\Meetily-ActuallyFree";
+  return L"C:\\Meetily-Norwegian";
 }
 
 std::wstring ChooseDirectory(HWND owner) {
@@ -908,7 +908,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   int x = work_area.left + ((work_area.right - work_area.left) - kWindowWidth) / 2;
   int y = work_area.top + ((work_area.bottom - work_area.top) - kWindowHeight) / 2;
   g_window = CreateWindowExW(WS_EX_APPWINDOW, window_class.lpszClassName,
-                             L"Meetily - Actually Free Setup", WS_POPUP,
+                             L"Meetily - Norwegian Setup", WS_POPUP,
                              x, y, kWindowWidth, kWindowHeight, nullptr, nullptr, instance, nullptr);
   if (!g_window) return 1;
 

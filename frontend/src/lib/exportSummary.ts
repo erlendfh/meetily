@@ -143,7 +143,7 @@ export function markdownToPlainText(markdown: string): string {
 // ---------- JSON ----------
 function createJson(markdown: string, baseName: string): string {
   const payload = {
-    app: 'Meetily - Actually Free',
+    app: 'Meetily - Norwegian',
     title: baseName,
     exportedAt: new Date().toISOString(),
     markdown,

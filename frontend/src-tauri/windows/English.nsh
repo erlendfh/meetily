@@ -1,4 +1,4 @@
-; Meetily - Actually Free — custom English installer strings
+; Meetily - Norwegian — custom English installer strings
 LangString addOrReinstall ${LANG_ENGLISH} "Add / reinstall components"
 LangString alreadyInstalled ${LANG_ENGLISH} "Already installed"
 LangString alreadyInstalledLong ${LANG_ENGLISH} "${PRODUCTNAME} ${VERSION} is already installed. Choose what to do next, then click Next."

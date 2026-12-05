@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core"
 import { Github, Shield, Cpu, Heart } from "lucide-react"
 
 /**
- * About panel for Meetily - Actually Free. Shows version, a short description,
+ * About panel for Meetily - Norwegian. Shows version, a short description,
  * and links to the source and privacy policy. Purely informational.
  */
 export function AboutSettings() {
@@ -27,7 +27,7 @@ export function AboutSettings() {
     invoke('open_external_url', { url }).catch((e) => console.error('Failed to open URL:', e));
   };
 
-  const REPO_URL = 'https://github.com/TylerBuza/Meetily-ActuallyFree';
+  const REPO_URL = 'https://github.com/erlendfh/meetily';
   const ORIGINAL_MEETILY_URL = 'https://github.com/Zackriya-Solutions/meeting-minutes';
   const AUTHOR_URL = 'https://buza.dev';
 
@@ -38,7 +38,7 @@ export function AboutSettings() {
         <div className="flex items-center gap-4">
           <Image src="/logo-collapsed.png" alt="Meetily" width={56} height={56} className="h-14 w-14 shrink-0 rounded-2xl shadow-sm" />
           <div>
-            <h3 className="text-lg font-semibold text-af-text">Meetily · Actually Free</h3>
+            <h3 className="text-lg font-semibold text-af-text">Meetily · Norwegian</h3>
             <p className="text-sm text-af-text-2">
               Version {version} · Privacy-first, on-device meeting assistant
             </p>
@@ -107,7 +107,7 @@ export function AboutSettings() {
             onClick={() => openUrl(AUTHOR_URL)}
             className="text-af-accent hover:underline"
           >
-            Meetily - Actually Free fork by Tyler Buza
+            Based on Actually Free by Tyler Buza
           </button>
         </p>
       </div>

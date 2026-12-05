@@ -69,7 +69,7 @@ export function About() {
                 <div className="mt-3">
                     {platform === 'macos' ? (
                         <Button
-                            onClick={() => openExternal('https://github.com/TylerBuza/Meetily-ActuallyFree/releases')}
+                            onClick={() => openExternal('https://github.com/erlendfh/meetily/releases')}
                             variant="outline"
                             size="sm"
                             className="text-xs"
@@ -132,10 +132,10 @@ export function About() {
             {/* Footer - Compact */}
             <div className="pt-2 border-t border-af-border text-center">
                 <p className="text-xs text-af-text-4">
-                    Meetily - Actually Free · Open source (MIT)
+                    Meetily - Norwegian · Open source (MIT)
                 </p>
                 <p className="mt-1 text-xs text-af-text-3">
-                    Tyler Buza ·{' '}
+                    Based on Actually Free by Tyler Buza ·{' '}
                     <button
                         type="button"
                         className="underline underline-offset-2 transition-colors hover:text-af-accent"

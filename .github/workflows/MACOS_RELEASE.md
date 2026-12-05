@@ -196,7 +196,7 @@ function Resolve-DispatchedRun {
 Dispatch the candidate and watch the exact resolved run:
 
 ```powershell
-$repo = "TylerBuza/Meetily-ActuallyFree"
+$repo = "erlendfh/meetily"
 $head = gh api "repos/$repo/git/ref/heads/main" --jq .object.sha
 if ($LASTEXITCODE -ne 0) { throw "Failed to resolve current main" }
 $dispatchStarted = [DateTimeOffset]::UtcNow
@@ -283,7 +283,7 @@ if ($candidateHead -ne $head) {
 }
 
 # Copy the lowercase SHA-256 produced on the physical test Mac with:
-# shasum -a 256 /path/to/Meetily-Actually-Free_X.Y.Z_aarch64.dmg
+# shasum -a 256 /path/to/Meetily-Norwegian_X.Y.Z_aarch64.dmg
 $testedDmgSha256 = "replace-with-the-physically-tested-dmg-sha256"
 if ($testedDmgSha256 -notmatch '^[0-9a-f]{64}$') {
   throw "A lowercase physical-test DMG SHA-256 is required"
@@ -429,7 +429,7 @@ the publisher:
 13. After use, verify the installed bundle again:
 
 ```bash
-codesign --verify --deep --strict "/Applications/Meetily - Actually Free.app"
+codesign --verify --deep --strict "/Applications/Meetily - Norwegian.app"
 ```
 
 ## Failure Triage

@@ -1,11 +1,11 @@
-# Privacy Policy — Meetily — Actually Free
+# Privacy Policy — Meetily — Norwegian
 
 **Short version: your data stays on your machine unless you explicitly choose to
 send it to a cloud provider or submit a crash report.**
 
 ## What we collect
 
-Meetily — Actually Free has **no automatic analytics, telemetry, or phone-home
+Meetily — Norwegian has **no automatic analytics, telemetry, or phone-home
 behavior**. There is no account, no sign-in, and no usage tracking. The app does not
 automatically send your audio, transcripts, summaries, crash reports, or usage data to
 us or anyone else.

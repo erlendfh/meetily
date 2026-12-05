@@ -72,9 +72,9 @@ function Build-VulkanProbe([string]$Sdk) {
 
 if ($BootstrapperOnly) {
   $dist = Join-Path $repo "dist"
-  $engineOutput = Join-Path $dist "Meetily-ActuallyFree-${appVersion}-x64-universal-updater.exe"
+  $engineOutput = Join-Path $dist "Meetily-Norwegian-${appVersion}-x64-universal-updater.exe"
   $updaterSignatureOutput = "$engineOutput.sig"
-  $output = Join-Path $dist "Meetily-ActuallyFree-${appVersion}-x64-universal-setup.exe"
+  $output = Join-Path $dist "Meetily-Norwegian-${appVersion}-x64-universal-setup.exe"
   $cpuBinary = Join-Path $repo "target\variants\cpu\release\meetily.exe"
 
   foreach ($required in @($engineOutput, $updaterSignatureOutput, $cpuBinary)) {
@@ -109,7 +109,7 @@ if ($BootstrapperOnly) {
   }
   $latestMetadata = Get-Content $latestPath -Raw | ConvertFrom-Json
   $latestPlatform = $latestMetadata.platforms.'windows-x86_64'
-  $expectedUpdaterUrl = "https://github.com/TylerBuza/Meetily-ActuallyFree/releases/download/v${appVersion}/$(Split-Path $engineOutput -Leaf)"
+  $expectedUpdaterUrl = "https://github.com/erlendfh/meetily/releases/download/v${appVersion}/$(Split-Path $engineOutput -Leaf)"
   $expectedUpdaterSignature = (Get-Content $updaterSignatureOutput -Raw).Trim()
   if ($latestMetadata.version -ne $appVersion -or
       $latestPlatform.url -ne $expectedUpdaterUrl -or
@@ -268,12 +268,12 @@ try {
   Remove-Item $universalMarker -Force -ErrorAction SilentlyContinue
 }
 
-$installer = Join-Path $cpuTarget "release\bundle\nsis\Meetily - Actually Free_${appVersion}_x64-setup.exe"
+$installer = Join-Path $cpuTarget "release\bundle\nsis\Meetily - Norwegian_${appVersion}_x64-setup.exe"
 if (-not (Test-Path $installer)) { throw "Universal installer missing: $installer" }
 $dist = Join-Path $repo "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
-$engineOutput = Join-Path $dist "Meetily-ActuallyFree-${appVersion}-x64-universal-updater.exe"
-$output = Join-Path $dist "Meetily-ActuallyFree-${appVersion}-x64-universal-setup.exe"
+$engineOutput = Join-Path $dist "Meetily-Norwegian-${appVersion}-x64-universal-updater.exe"
+$output = Join-Path $dist "Meetily-Norwegian-${appVersion}-x64-universal-setup.exe"
 Remove-Item "$output.sig" -Force -ErrorAction SilentlyContinue
 Copy-Item $installer $engineOutput -Force
 
@@ -307,7 +307,7 @@ $releaseNotes = if (Test-Path $notesPath) {
     # PowerShell can serialize that as an object (including filesystem details),
     # but the updater requires notes to be plain text.
     [System.IO.File]::ReadAllText($notesPath)
-} else { "Meetily $appVersion. See https://github.com/TylerBuza/Meetily-ActuallyFree/releases/tag/v$appVersion for release notes." }
+} else { "Meetily $appVersion. See https://github.com/erlendfh/meetily/releases/tag/v$appVersion for release notes." }
 $latest = [ordered]@{
   version = $appVersion
     notes = $releaseNotes
@@ -315,7 +315,7 @@ $latest = [ordered]@{
   platforms = [ordered]@{
     "windows-x86_64" = [ordered]@{
       signature = $signature
-      url = "https://github.com/TylerBuza/Meetily-ActuallyFree/releases/download/v${appVersion}/${installerName}"
+      url = "https://github.com/erlendfh/meetily/releases/download/v${appVersion}/${installerName}"
     }
   }
 }

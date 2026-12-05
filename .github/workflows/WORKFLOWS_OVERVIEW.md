@@ -278,7 +278,7 @@ meetily-{workflow}-{platform}-{target}-{version}
 **Examples:**
 - `meetily-devtest-macOS-aarch64-apple-darwin-0.1.3`
 - `meetily-test-windows-x86_64-pc-windows-msvc-0.1.3`
-- `meetily-actually-free-0.2.5-macos-aarch64`
+- `meetily-norwegian-0.2.5-macos-aarch64`
 
 ---
 

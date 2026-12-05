@@ -195,7 +195,7 @@ fn windows_cuda_reconfiguration_status() -> CudaReconfigurationStatus {
         ),
         reconfiguration_required: driver_state == CudaDriverState::Ready && !cuda_compiled,
         setup_download_url: Some(format!(
-            "https://github.com/TylerBuza/Meetily-ActuallyFree/releases/download/v{version}/Meetily-ActuallyFree-{version}-x64-universal-setup.exe",
+            "https://github.com/erlendfh/meetily/releases/download/v{version}/Meetily-Norwegian-{version}-x64-universal-setup.exe",
             version = env!("CARGO_PKG_VERSION"),
         )),
     }

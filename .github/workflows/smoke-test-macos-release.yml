@@ -46,7 +46,7 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-macos$ ]]
           VERSION="${RELEASE_TAG#v}"
           VERSION="${VERSION%-macos}"
-          DMG_NAME="Meetily-Actually-Free_${VERSION}_aarch64.dmg"
+          DMG_NAME="Meetily-Norwegian_${VERSION}_aarch64.dmg"
           SUM_NAME="SHA256SUMS-macos.txt"
           META_NAME="macos-release-metadata.json"
 

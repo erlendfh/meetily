@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn never_treats_meetily_as_a_meeting() {
         assert!(is_self_process("meetily.exe"));
-        assert!(is_self_process("Meetily - Actually Free.exe"));
+        assert!(is_self_process("Meetily - Norwegian.exe"));
         assert!(!is_self_process("ms-teams.exe"));
     }
 
