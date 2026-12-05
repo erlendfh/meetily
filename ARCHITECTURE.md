@@ -915,6 +915,34 @@ icon-source.png
   -> src/app/favicon.ico -> Next.js favicon
 ```
 
+`icon-source.png` is deliberately the "legacy macOS grid" variant: the art
+scaled to 824x824 inside a 1024 canvas with ~185px rounded corners and
+transparent outside. `icon-1024.png` is an identical copy. The unclipped,
+fully opaque art lives in `icon-fullbleed-1024.png` and is also the single layer
+of the Icon Composer package `icons/icon.icon/` (`icon.json` + `Assets/`), with
+glass, specular, translucency and shadow disabled so macOS 26+ renders the art
+as designed.
+
+```text
+icon-fullbleed-1024.png -> icons/icon.icon  -> Assets.car + CFBundleIconName (macOS 26+)
+icon-source.png (grid)  -> tauri icon       -> icns/ico/png set (macOS 14-15 fallback via
+                                               CFBundleIconFile, Windows, Linux, Store)
+                        -> public/logo*.png, public/icon_*.png, src/app/favicon.ico
+```
+
+macOS 26+ "jails" icons that lack an Assets.car app icon onto a grey squircle,
+which is why `icons/icon.icon` is listed in `bundle.icon`. Tauri compiles it with
+`actool`; this needs Xcode 26+ on the build machine, otherwise Tauri logs a
+warning and silently ships only the icns fallback. Regenerate the platform set
+with `tauri icon src-tauri/icon-source.png` (run from `frontend/`), then resize
+the `public/` assets and `favicon.ico` from the same file with ImageMagick. If
+the art changes, replace `icons/icon.icon/Assets/fullbleed.png` too. Validate the
+package with `xcrun actool icons/icon.icon --compile <dir> --app-icon Icon
+--include-all-app-icons --target-device mac --minimum-deployment-target 26.0
+--platform macosx --output-partial-info-plist <dir>/p.plist` and check that
+`xcrun assetutil --info <dir>/Assets.car` lists "Icon Image" entries. The real
+Dock appearance is only verifiable in an installed `tauri build` bundle.
+
 `tauri.conf.json` and `build-installer-bootstrapper.ps1` both reference the
 generated `icon.*` family. Do not introduce a second `app_icon.*` family: that
 previous duplication allowed the tray/app and installer to silently use
