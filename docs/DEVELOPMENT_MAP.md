@@ -246,6 +246,17 @@ ownership and lifecycle limits. Related
 speaker/retranscription dialogs. `useDiarizationEngine.ts` refreshes selected-engine
 state for dialogs, including native activation events and stale-response guards.
 
+Built-in AI summary models are a static registry in
+`frontend/src-tauri/src/summary/summary_engine/models.rs`; Settings lists it
+unfiltered via `builtin_ai_list_models`, and download/scan check the exact
+`size_bytes`. A model can be added there only if its prompt format matches a
+template that `format_prompt` already knows (`gemma3`, `qwen3.5_nonthinking`).
+The Norwegian Borealis models (NbAiLab, NB-license) and Gemma 3 12B are
+Gemma 3 based and reuse the `gemma3` template and sampling preset. Onboarding
+only auto-selects models ranked in `summary_model_priority` (`commands.rs`), so
+new entries stay opt-in. Unit tests in `models.rs` pin names, URLs and byte
+sizes. They do not download or run the models.
+
 Live ASR and post-call ASR defaults are independent. Optional Whisper activation
 saves the **post-call** default; it must not replace the live Parakeet selection.
 
