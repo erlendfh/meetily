@@ -157,8 +157,10 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 Completed live segments are directly editable in `recording/LiveSession.tsx` →
 `VirtualizedTranscriptView.tsx` → `EditableTranscriptText.tsx`, including while
 paused. Editable views retain individual segment boundaries and virtualize from
-the first row; focused rows and failed drafts are pinned in the virtualizer range
-and automatic scrolling pauses until blur. The live `transcript-update` event is
+the first row. Transcript fields use the blinking caret as their focus cue, with
+no field outline or focus ring. Focused rows and failed drafts stay pinned in
+the virtualizer range and automatic scrolling pauses until blur. The live
+`transcript-update` event is
 emitted once per completed VAD chunk under a new native sequence ID. Whisper's
 legacy `is_partial` flag only means its input window is shorter than 15 seconds;
 it does not mean the emitted words will be revised. `TranscriptContext` normalizes

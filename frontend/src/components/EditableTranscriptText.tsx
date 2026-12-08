@@ -68,7 +68,7 @@ export function EditableTranscriptText({ text, displayText, label, readOnly, sav
         onFocusChange(false);
         onBlur?.();
       }}
-      className="block min-h-[1.625rem] w-full resize-none overflow-hidden rounded-sm bg-transparent p-0 text-sm leading-relaxed text-af-text focus:outline-none focus-visible:ring-2 focus-visible:ring-af-accent/40"
+      className="block min-h-[1.625rem] w-full resize-none overflow-hidden rounded-sm bg-transparent p-0 text-sm leading-relaxed text-af-text focus:outline-none focus-visible:outline-none focus-visible:ring-0"
     />
     {error && <p role="alert" className="mt-1 text-xs text-af-danger">Could not save this correction. Your draft is still here; try again before stopping.</p>}
     {!error && saveError && <p role="alert" className="mt-1 text-xs text-af-danger">{saveError}</p>}
