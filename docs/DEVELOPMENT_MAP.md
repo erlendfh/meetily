@@ -686,10 +686,13 @@ ID even if the display name changes. The native template loader publishes a
 complete JSON file in the local data directory, which takes precedence over
 bundled and embedded copies. Deleting a local override reveals the packaged
 template again. Section formatting hints survive edits and can be changed in
-the template JSON on disk.
+the template JSON on disk. The editor can move sections up or down and insert
+a blank section below an existing one. It saves sections in the displayed order.
 
 The native `summary::templates` tests include a temporary-directory regression
 for override precedence, formatting-hint preservation, and fallback after
 removing the local file. All 12 native template tests passed on macOS. In the
 development browser preview, loading, saving, updating, and deleting an override
-restored the original template. Preview edits are kept in memory.
+restored the original template. The preview also verified the section controls
+on hover and focus, both move directions, insertion, and saved order after
+reopening. Preview edits are kept in memory.

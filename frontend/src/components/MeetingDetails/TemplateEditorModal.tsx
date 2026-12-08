@@ -1,8 +1,8 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { Plus, Trash2, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ListPlus, Plus, Trash2, X } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
@@ -14,6 +14,7 @@ import type { TemplateDraft, TemplateInfo } from '@/hooks/meeting-details/useTem
 
 type SectionDraft = TemplateDraft['sections'][number];
 type Format = SectionDraft['format'];
+type EditorSection = SectionDraft & { editorId: number };
 
 const FORMATS: Array<{ value: Format; label: string }> = [
   { value: 'list', label: 'List' },
@@ -35,7 +36,7 @@ function slugify(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60);
 }
 
-const emptySection = (): SectionDraft => ({ title: '', instruction: '', format: 'list' });
+const emptySection = (editorId: number): EditorSection => ({ editorId, title: '', instruction: '', format: 'list' });
 
 export function TemplateEditorModal({
   open,
@@ -47,7 +48,8 @@ export function TemplateEditorModal({
 }: TemplateEditorModalProps) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [sections, setSections] = useState<SectionDraft[]>([emptySection()]);
+  const [sections, setSections] = useState<EditorSection[]>(() => [emptySection(0)]);
+  const nextSectionId = useRef(1);
   const [saving, setSaving] = useState(false);
   const [loadingId, setLoadingId] = useState<string>();
   const [deleting, setDeleting] = useState(false);
@@ -59,11 +61,28 @@ export function TemplateEditorModal({
     setEditingId(undefined);
     setName('');
     setDescription('');
-    setSections([emptySection()]);
+    setSections([emptySection(nextSectionId.current++)]);
   };
 
   const updateSection = (i: number, patch: Partial<SectionDraft>) => {
     setSections((prev) => prev.map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
+  };
+
+  const insertSection = (index: number) => {
+    const section = emptySection(nextSectionId.current++);
+    setSections((prev) => [...prev.slice(0, index), section, ...prev.slice(index)]);
+  };
+
+  const moveSection = (index: number, direction: -1 | 1) => {
+    setSections((prev) => {
+      const destination = index + direction;
+      if (destination < 0 || destination >= prev.length) return prev;
+
+      const reordered = [...prev];
+      reordered[index] = prev[destination];
+      reordered[destination] = prev[index];
+      return reordered;
+    });
   };
 
   const load = async (id: string) => {
@@ -72,7 +91,7 @@ export function TemplateEditorModal({
       const template = await onLoad(id);
       setName(template.name);
       setDescription(template.description);
-      setSections(template.sections);
+      setSections(template.sections.map((section) => ({ ...section, editorId: nextSectionId.current++ })));
       setEditingId(id);
     } catch (e) {
       toast.error(typeof e === 'string' ? e : 'Failed to load template');
@@ -84,7 +103,11 @@ export function TemplateEditorModal({
   const save = async () => {
     if (!name.trim()) return toast.error('Template name is required');
     if (!description.trim()) return toast.error('Template description is required');
-    const cleaned = sections.map((s) => ({ ...s, title: s.title.trim(), instruction: s.instruction.trim() }));
+    const cleaned = sections.map(({ editorId, ...section }) => ({
+      ...section,
+      title: section.title.trim(),
+      instruction: section.instruction.trim(),
+    }));
     if (cleaned.some((s) => !s.title || !s.instruction)) {
       return toast.error('Each section needs a title and instruction');
     }
@@ -207,21 +230,21 @@ export function TemplateEditorModal({
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-af-text-2">Sections</span>
-              <Button variant="ghost" size="xs" onClick={() => setSections((p) => [...p, emptySection()])}>
+              <Button variant="ghost" size="xs" onClick={() => insertSection(sections.length)}>
                 <Plus />
                 Add section
               </Button>
             </div>
 
             {sections.map((s, i) => (
-              <div key={i} className="space-y-2 rounded-xl border border-af-border p-3">
-                <div className="flex items-center gap-2">
+              <div key={s.editorId} role="group" aria-label={s.title || `Section ${i + 1}`} className="group/section space-y-2 rounded-xl border border-af-border p-3">
+                <div className="flex flex-wrap items-center gap-2">
                   <Input
                     value={s.title}
                     onChange={(e) => updateSection(i, { title: e.target.value })}
                     placeholder="Section title, e.g. Action items"
                     aria-label="Section title"
-                    className="flex-1"
+                    className="min-w-28 flex-1"
                   />
                   <Select value={s.format} onValueChange={(value) => updateSection(i, { format: value as Format })}>
                     <SelectTrigger className="w-36 shrink-0" aria-label="Section format">
@@ -235,15 +258,39 @@ export function TemplateEditorModal({
                       ))}
                     </SelectContent>
                   </Select>
-                  {sections.length > 1 && (
-                    <IconButton
-                      label="Remove section"
-                      icon={<X />}
-                      tooltip={false}
-                      className="shrink-0 text-af-text-3"
-                      onClick={() => setSections((p) => p.filter((_, idx) => idx !== i))}
-                    />
-                  )}
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <div className="flex items-center gap-0.5 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover/section:opacity-100 [@media(hover:hover)]:group-focus-within/section:opacity-100">
+                      <IconButton
+                        label="Move section up"
+                        icon={<ArrowUp />}
+                        size="icon-xs"
+                        disabled={i === 0}
+                        onClick={() => moveSection(i, -1)}
+                      />
+                      <IconButton
+                        label="Move section down"
+                        icon={<ArrowDown />}
+                        size="icon-xs"
+                        disabled={i === sections.length - 1}
+                        onClick={() => moveSection(i, 1)}
+                      />
+                      <IconButton
+                        label="Insert new section below"
+                        icon={<ListPlus />}
+                        size="icon-xs"
+                        onClick={() => insertSection(i + 1)}
+                      />
+                    </div>
+                    {sections.length > 1 && (
+                      <IconButton
+                        label="Remove section"
+                        icon={<X />}
+                        tooltip={false}
+                        className="shrink-0 text-af-text-3"
+                        onClick={() => setSections((p) => p.filter((_, idx) => idx !== i))}
+                      />
+                    )}
+                  </div>
                 </div>
                 <Textarea
                   value={s.instruction}
