@@ -560,6 +560,13 @@ WeSpeaker embeddings in Pyannote live sessions and as a separate identity
 matcher for Nemotron live and both post-call paths. Nemotron remains the selected
 diarizer; its channel numbers never establish persistent identity.
 
+Whisper now pins whisper-rs 0.16.0 (whisper-rs-sys 0.15.0 / whisper.cpp 1.8.3).
+Both decode entry points use its segment iterator API; prompt token IDs and
+external capture timing/provenance remain unchanged. Native binding compilation
+requires Rust 1.88 or newer. See [WHISPER_UPGRADE_2026_12.md](WHISPER_UPGRADE_2026_12.md)
+for model-dependent silence/speech replay and platform qualification: upstream
+no-speech support alone does not eliminate the observed near-silence output.
+
 From `frontend/`, run all frontend test files in separate Bun processes. The
 portable runner discovers `tests/**/*.test.{js,mjs,ts,tsx}` and fails if any file
 fails. CI uses the same command, including optional-download, diarization, Labs,

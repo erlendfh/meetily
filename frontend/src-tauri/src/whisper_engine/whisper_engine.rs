@@ -4,7 +4,7 @@ use std::path::{PathBuf};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperToken, FullParams, SamplingStrategy};
+use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperTokenId, FullParams, SamplingStrategy};
 use serde::{Serialize, Deserialize};
 use anyhow::{Result, anyhow};
 use reqwest::Client;
@@ -14,6 +14,10 @@ use crate::config::WHISPER_MODEL_CATALOG;
 use super::acceleration::{whisper_context_acceleration_for, WhisperCompiledBackend};
 
 const MAX_INITIAL_PROMPT_TOKENS: usize = 224;
+
+#[cfg(test)]
+#[path = "silence_qualification.rs"]
+mod silence_qualification;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ModelStatus {
@@ -55,20 +59,28 @@ impl WhisperEngine {
     fn tokenize_initial_prompt(
         ctx: &WhisperContext,
         initial_prompt: Option<&str>,
-    ) -> Result<Vec<WhisperToken>> {
+    ) -> Result<Vec<WhisperTokenId>> {
         let Some(prompt) = initial_prompt.filter(|prompt| !prompt.trim().is_empty()) else {
             return Ok(Vec::new());
         };
 
         let mut tokens = ctx.tokenize(prompt, prompt.len().saturating_add(1))?;
-        if tokens.len() > MAX_INITIAL_PROMPT_TOKENS {
+        Self::truncate_initial_prompt_tokens(&mut tokens, ctx.n_text_ctx());
+        Ok(tokens)
+    }
+
+    fn truncate_initial_prompt_tokens(tokens: &mut Vec<WhisperTokenId>, text_context: i32) {
+        // Upstream reserves a slot for its previous-text marker and retains the *last*
+        // tokens when over budget. Fit our prefix first so it cannot drop its first word.
+        let limit = ((text_context / 2).saturating_sub(1).max(0) as usize)
+            .min(MAX_INITIAL_PROMPT_TOKENS);
+        if tokens.len() > limit {
             log::warn!(
                 "Whisper vocabulary prompt exceeded {} tokens and was truncated",
-                MAX_INITIAL_PROMPT_TOKENS
+                limit
             );
-            tokens.truncate(MAX_INITIAL_PROMPT_TOKENS);
+            tokens.truncate(limit);
         }
-        Ok(tokens)
     }
 
     /// Detect available GPU acceleration capabilities
@@ -328,7 +340,7 @@ impl WhisperEngine {
                     // let _suppressor = crate::whisper_engine::StderrSuppressor::new();
 
                     // Load whisper context with hardware-optimized parameters
-                    WhisperContext::new_with_params(&model_info.path.to_string_lossy(), context_param)
+                    WhisperContext::new_with_params(&model_info.path, context_param)
                         .map_err(|e| anyhow!("Failed to load model {}: {}", model_name, e))?
                     // Suppressor dropped here, stderr restored
                 };
@@ -583,14 +595,13 @@ impl WhisperEngine {
 
         // Additional suppression to reduce C library verbosity
         params.set_suppress_blank(true);
-        params.set_suppress_non_speech_tokens(true);
+        params.set_suppress_nst(true);
         params.set_temperature(adaptive_config.temperature);
         params.set_max_initial_ts(1.0);
         params.set_entropy_thold(2.4);
         params.set_logprob_thold(-1.0);
-        // BALANCED FIX: Lowered from 0.75 to 0.55 to allow quiet speech detection
-        // Previous value was too aggressive and rejected valid quiet speech
-        // 0.55 is balanced - prevents hallucinations while preserving quiet speech
+        // whisper.cpp >= 1.7.3 implements this check. A lower threshold rejects more
+        // no-speech predictions; upstream also checks decoder log probability.
         params.set_no_speech_thold(if super::labs::strict_silence_enabled() { 0.45 } else { 0.55 });
         params.set_max_len(200);
         params.set_single_segment(false);
@@ -606,23 +617,20 @@ impl WhisperEngine {
 
         // PERFORMANCE: Suppress verbose C library logs during transcription
         // This hides whisper_full_with_state debug logs and beam search details
-        let (num_segments, state) = {
+        let state = {
             // let _suppressor = crate::whisper_engine::StderrSuppressor::new();
 
             let mut state = ctx.create_state()?;
             state.full(params, &audio_data)?;
-            let num_segments = state.full_n_segments();
-
-            (num_segments, state)
+            state
             // Suppressor dropped here, stderr restored
         };
         let mut result = String::new();
         let mut total_confidence = 0.0;
         let mut segment_count = 0;
 
-        let num_segments = num_segments?;
-        for i in 0..num_segments {
-            let segment_text = match state.full_get_segment_text_lossy(i) {
+        for segment in state.as_iter() {
+            let segment_text = match segment.to_str_lossy() {
                 Ok(text) => text,
                 Err(_) => continue,
             };
@@ -708,14 +716,12 @@ impl WhisperEngine {
 
         // BALANCED settings - good quality with reasonable speed
         params.set_suppress_blank(true);
-        params.set_suppress_non_speech_tokens(true);
+        params.set_suppress_nst(true);
         params.set_temperature(0.3);             // Lower than 0.4 for consistency, higher than 0.0 for quality
         params.set_max_initial_ts(1.0);
         params.set_entropy_thold(2.4);
         params.set_logprob_thold(-1.0);
-        // BALANCED FIX: Lowered from 0.75 to 0.55 to allow quiet speech detection
-        // Previous value was too aggressive and rejected valid quiet speech
-        // 0.55 is balanced - prevents hallucinations while preserving quiet speech
+        // Keep post-call rejection consistent with the live decoder above.
         params.set_no_speech_thold(if super::labs::strict_silence_enabled() { 0.45 } else { 0.55 });
 
         // Reasonable length limits
@@ -778,7 +784,7 @@ impl WhisperEngine {
         state.full(params, &audio_data)?;
 
         // Extract text with improved segment handling
-        let num_segments = state.full_n_segments()?;
+        let num_segments = state.full_n_segments();
 
         // Performance optimization: reduce segment completion logging
         // Only log for significant transcriptions to avoid I/O overhead
@@ -787,21 +793,21 @@ impl WhisperEngine {
         }
         let mut result = String::new();
 
-        for i in 0..num_segments {
-            let segment_text = match state.full_get_segment_text_lossy(i) {
+        for segment in state.as_iter() {
+            let segment_text = match segment.to_str_lossy() {
                 Ok(text) => text,
                 Err(_) => continue,
             };
 
-            let _start_time = state.full_get_segment_t0(i).unwrap_or(0);
-            let _end_time = state.full_get_segment_t1(i).unwrap_or(0);
+            let _start_time = segment.start_timestamp();
+            let _end_time = segment.end_timestamp();
 
             // Performance optimization: remove per-segment debug logging
             // This was causing significant I/O overhead during transcription
             // Only log segments for very long audio (>30s) or when explicitly debugging
             if duration_seconds > 30.0 {
                 perf_trace!("Segment {} ({:.2}s-{:.2}s): '{}'",
-                           i, _start_time as f64 / 100.0, _end_time as f64 / 100.0, segment_text);
+                           segment.segment_index(), _start_time as f64 / 100.0, _end_time as f64 / 100.0, segment_text);
             }
 
             // Clean and append segment text

@@ -124,13 +124,25 @@ speaker; a named label missing from the saved transcript reports that condition.
 
 ## Feature 8: Whisper silence guard
 
-The branch already uses VAD/energy checks, repetition cleanup, Whisper
-`set_logprob_thold(-1.0)`, entropy threshold 2.4, and no-speech threshold 0.55.
-Labs persists a stricter no-speech threshold of 0.45, read atomically by both
-Whisper decode entry points. This may reject quiet speech; it does not imply
-confidence calibration. The plan's `compression_ratio_threshold` call is not
-available in the pinned whisper-rs API, and token suppression/temperature
-fallback claims are not added without verified support.
+The branch uses VAD, repetition cleanup, Whisper `set_logprob_thold(-1.0)`,
+entropy threshold 2.4, and no-speech threshold 0.55. Labs persists a stricter
+no-speech threshold of 0.45, read atomically by both Whisper decode entry points.
+The former whisper-rs 0.13.2 dependency bundled whisper.cpp 1.7.1, which did not
+implement that threshold. The pinned whisper-rs 0.16.0 / whisper-rs-sys 0.15.0
+upgrade bundles whisper.cpp 1.8.3, where rejection requires **both** a high
+no-speech probability and decoder average log probability below -1.0.
+
+The upgrade alone still produces text on recorded near-silence with the
+Norwegian model; lowering only the no-speech threshold cannot reject an output
+whose decoder log probability exceeds -1.0. The saved confidence remains a
+legacy text-length estimate, not model confidence, and must not be used to gate
+short replies. Live decoding rejects only exact-zero chunks after VAD; the
+post-call retranscription pipeline has a separate RMS/peak prefilter before
+calling the same decoder. Direct decoder replay does not exercise those gates.
+See [Whisper upgrade qualification](WHISPER_UPGRADE_2026_12.md) for test commands,
+real-model results, and remaining limits. No new loudness gate or phrase
+blacklist is part of this upgrade. The plan's `compression_ratio_threshold`
+call is not available in the pinned whisper-rs API.
 
 ## Feature 12: clean transcript view
 
