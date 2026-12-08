@@ -34,6 +34,25 @@ fn vocabulary_prefix_fits_the_native_prompt_budget() {
     }
 }
 
+#[tokio::test]
+async fn silence_gate_preserves_the_model_required_error() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let engine = WhisperEngine::new_with_models_dir(Some(temp.path().to_path_buf()))?;
+    for samples in [Vec::new(), vec![0.0; 480], vec![1e-5; 480]] {
+        let error = engine
+            .transcribe_audio_with_confidence(samples.clone(), Some("no".into()), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No model loaded"));
+        let error = engine
+            .transcribe_audio(samples, Some("no".into()), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No model loaded"));
+    }
+    Ok(())
+}
+
 /// MEETILY_WHISPER_CASES is a JSON array of {name, wav, expected_contains?, gain?, prompt?}.
 /// WAVs must be 16 kHz (PCM16 or float32). Float32 preserves near-silence below PCM16's floor.
 /// GPU is opt-in so a CPU run also works without access to a display/GPU session.
@@ -99,14 +118,20 @@ async fn real_model_silence_and_speech_replay() -> Result<()> {
             "nonfinite audio"
         );
 
-        let with_confidence = engine
+        let (with_confidence, confidence, is_partial) = engine
             .transcribe_audio_with_confidence(
                 samples.clone(),
                 Some("no".into()),
                 case.prompt.as_deref(),
             )
-            .await?
-            .0;
+            .await?;
+        anyhow::ensure!(
+            is_partial == (samples.len() < 240_000),
+            "partial flag changed"
+        );
+        if case.expected_contains.is_empty() && with_confidence.is_empty() {
+            anyhow::ensure!(confidence == 0.0, "silence confidence must be zero");
+        }
         let plain = engine
             .transcribe_audio(samples, Some("no".into()), case.prompt.as_deref())
             .await?;

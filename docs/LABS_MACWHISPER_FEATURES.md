@@ -136,13 +136,19 @@ The upgrade alone still produces text on recorded near-silence with the
 Norwegian model; lowering only the no-speech threshold cannot reject an output
 whose decoder log probability exceeds -1.0. The saved confidence remains a
 legacy text-length estimate, not model confidence, and must not be used to gate
-short replies. Live decoding rejects only exact-zero chunks after VAD; the
-post-call retranscription pipeline has a separate RMS/peak prefilter before
-calling the same decoder. Direct decoder replay does not exercise those gates.
+short replies. The worker still rejects exact-zero chunks after VAD; both
+Whisper decoder entry points now also reject digital near-silence using a
+shared -70 dBFS RMS floor over 30 ms windows. This conservative acoustic guard
+is always active, independently of the Labs no-speech switch. A qualifying
+window keeps the entire turn, including quiet words and surrounding pauses.
+The post-call retranscription pipeline retains its separate RMS/peak prefilter
+before calling the same decoder. Direct decoder replay exercises the new
+decoder gate, not those pipeline filters.
 See [Whisper upgrade qualification](WHISPER_UPGRADE_2026_12.md) for test commands,
-real-model results, and remaining limits. No new loudness gate or phrase
-blacklist is part of this upgrade. The plan's `compression_ratio_threshold`
-call is not available in the pinned whisper-rs API.
+real-model results, and remaining limits; the subsequent
+[Whisper audio gate](WHISPER_AUDIO_GATE.md) documents the acoustic fix and its
+qualification. No phrase blacklist is introduced. The plan's
+`compression_ratio_threshold` call is not available in the pinned whisper-rs API.
 
 ## Feature 12: clean transcript view
 

@@ -61,6 +61,10 @@ legacy text-length estimate and must not substitute for decoder probability.
 separate acoustic guard or model/decoder policy still needs qualification. No
 new loudness threshold or blacklist is introduced by this change.
 
+The subsequent [Whisper audio gate](WHISPER_AUDIO_GATE.md) implements that
+separate acoustic guard. This document's table preserves the upgrade-only
+results; it is not a description of the later gate's behavior.
+
 ## Replaying locally
 
 Use a local JSON array such as:
@@ -91,9 +95,9 @@ cargo test -p meetily --lib real_model_silence_and_speech_replay --locked -- \
 CPU is the default. Set `MEETILY_WHISPER_GPU=1` for the compiled GPU backend;
 the test uses production acceleration selection, including flash attention.
 Case output omits recognized speech, but native debug builds can print decoded
-tokens; keep logs local and never commit them. The silence expectations above
-currently fail deliberately: this command is an explicit diagnostic, not a
-passing qualification claim.
+tokens; keep logs local and never commit them. At the upgrade-only commit the
+silence expectations above failed: this command is an explicit diagnostic,
+not an ordinary suite check. See the gate note for subsequent passing results.
 
 ## Build and remaining qualification
 

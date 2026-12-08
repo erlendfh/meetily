@@ -566,6 +566,10 @@ external capture timing/provenance remain unchanged. Native binding compilation
 requires Rust 1.88 or newer. See [WHISPER_UPGRADE_2026_12.md](WHISPER_UPGRADE_2026_12.md)
 for model-dependent silence/speech replay and platform qualification: upstream
 no-speech support alone does not eliminate the observed near-silence output.
+The follow-up [Whisper audio gate](WHISPER_AUDIO_GATE.md) rejects digital
+near-silence in both decode methods before inference, using 30 ms windows at
+-70 dBFS RMS. It leaves VAD/capture, the entire accepted audio turn, source
+labels and external timing intact; ordinary quiet speech still reaches Whisper.
 
 From `frontend/`, run all frontend test files in separate Bun processes. The
 portable runner discovers `tests/**/*.test.{js,mjs,ts,tsx}` and fails if any file

@@ -12,6 +12,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use crate::config::WHISPER_MODEL_CATALOG;
 use super::acceleration::{whisper_context_acceleration_for, WhisperCompiledBackend};
+use super::audio_gate::has_transcribable_energy;
 
 const MAX_INITIAL_PROMPT_TOKENS: usize = 224;
 
@@ -553,6 +554,12 @@ impl WhisperEngine {
         let ctx = ctx_lock.as_ref()
             .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
 
+        let duration_seconds = audio_data.len() as f64 / 16000.0;
+        let is_partial = duration_seconds < 15.0;
+        if !has_transcribable_energy(&audio_data) {
+            return Ok((String::new(), 0.0, is_partial));
+        }
+
         let prompt_tokens = Self::tokenize_initial_prompt(ctx, initial_prompt)?;
 
         // Get adaptive configuration based on hardware
@@ -611,9 +618,6 @@ impl WhisperEngine {
             // Note: whisper.cpp may or may not expose thread control through params
             // Removed debug log to reduce I/O overhead in transcription hot path
         }
-
-        let duration_seconds = audio_data.len() as f64 / 16000.0;
-        let is_partial = duration_seconds < 15.0; // Consider chunks under 15s as partial
 
         // PERFORMANCE: Suppress verbose C library logs during transcription
         // This hides whisper_full_with_state debug logs and beam search details
@@ -675,6 +679,10 @@ impl WhisperEngine {
         let ctx_lock = self.current_context.read().await;
         let ctx = ctx_lock.as_ref()
             .ok_or_else(|| anyhow!("No model loaded. Please load a model first."))?;
+
+        if !has_transcribable_energy(&audio_data) {
+            return Ok(String::new());
+        }
 
         let prompt_tokens = Self::tokenize_initial_prompt(ctx, initial_prompt)?;
 
