@@ -17,8 +17,8 @@
  *   3. `hooks/usePaginatedTranscripts.ts`               (paginated)
  */
 
-import { memo, startTransition, useEffect, useMemo, useReducer, useRef } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
+import { memo, startTransition, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { defaultRangeExtractor, useVirtualizer } from '@tanstack/react-virtual';
 import { motion } from 'framer-motion';
 import { GitMerge, Mic } from 'lucide-react';
 import { useAutoScroll } from '@/hooks/useAutoScroll';
@@ -26,6 +26,7 @@ import { useTranscriptStreaming } from '@/hooks/useTranscriptStreaming';
 import { useUserName } from '@/hooks/useUserName';
 import { TranscriptSegmentData } from '@/types';
 import { Spinner } from '@/components/ui/spinner';
+import { EditableTranscriptText } from '@/components/EditableTranscriptText';
 import { cn } from '@/lib/utils';
 import { cleanTranscriptText } from '@/lib/labs';
 import { displaySpeaker, isUserSpeaker, speakerColor, speakerColorIndexMap, speakerColorValue, speakerDot, speakerKey } from '@/utils/speakerUtils';
@@ -76,6 +77,9 @@ export interface VirtualizedTranscriptViewProps {
   textMode?: TranscriptTextMode;
   /** Colour slot per speaker key (speakerColorIndexMap). Worked out from the lines when not given. */
   colorIndices?: Map<string, number>;
+  /** Synchronous recording-scoped correction; throwing keeps the draft unsaved. */
+  onTextChange?: (segmentId: string, text: string) => void;
+  editingDisabled?: boolean;
 }
 
 const VIRTUALIZATION_THRESHOLD = 10;
@@ -157,6 +161,10 @@ const TurnRow = memo(function TurnRow({
   onRenameSpeaker,
   onMergeSpeaker,
   onSeek,
+  onTextChange,
+  editingDisabled,
+  onEditingChange,
+  onUnsavedChange,
 }: {
   turn: Turn;
   text: string;
@@ -171,6 +179,10 @@ const TurnRow = memo(function TurnRow({
   onRenameSpeaker?: VirtualizedTranscriptViewProps['onRenameSpeaker'];
   onMergeSpeaker?: VirtualizedTranscriptViewProps['onMergeSpeaker'];
   onSeek?: VirtualizedTranscriptViewProps['onSeek'];
+  onTextChange?: VirtualizedTranscriptViewProps['onTextChange'];
+  editingDisabled?: boolean;
+  onEditingChange: (segmentId: string, focused: boolean) => void;
+  onUnsavedChange: (segmentId: string, unsaved: boolean) => void;
 }) {
   const speaker = turn.speaker;
   const isYou = isUserSpeaker(speaker);
@@ -180,7 +192,7 @@ const TurnRow = memo(function TurnRow({
 
   return (
     <div id={`segment-${turn.id}`} className={cn('flex pb-3', isYou ? 'justify-end pl-8' : 'justify-start pr-8')}>
-      <div className={cn('flex min-w-0 max-w-[92%] flex-col gap-1', isYou ? 'items-end' : 'items-start')}>
+      <div className={cn('flex min-w-0 max-w-[92%] flex-col gap-1', onTextChange && 'w-full', isYou ? 'items-end' : 'items-start')}>
         <div className={cn('flex items-center gap-2', isYou && 'flex-row-reverse')}>
           <span aria-hidden className={cn('h-2 w-2 shrink-0 rounded-full', speakerDot(speaker, colorIndex))} />
           {speaker && (
@@ -229,6 +241,7 @@ const TurnRow = memo(function TurnRow({
         <div
           className={cn(
             'rounded-2xl border px-3.5 py-2 transition-[box-shadow,border-color,background-color] duration-200',
+            onTextChange && 'w-full',
             // Others' bubbles carry a faint wash of their colour (globals.css).
             isYou ? 'rounded-tr-md border-af-accent/25 bg-af-accent/[0.12]' : 'af-speaker-bubble rounded-tl-md',
             active && 'border-af-accent/60 shadow-[0_0_0_3px_rgb(var(--af-accent-rgb)/0.14)]',
@@ -236,7 +249,17 @@ const TurnRow = memo(function TurnRow({
           )}
           style={isYou ? undefined : ({ '--chip': speakerColorValue(speaker, colorIndex) } as React.CSSProperties)}
         >
-          <p className={cn('text-sm leading-relaxed text-af-text', isStreaming && 'opacity-80')}>{shown}</p>
+          {onTextChange && !turn.isPartial ? (
+            <EditableTranscriptText
+              text={turn.text}
+              displayText={shownText(turn.text, textMode)}
+              label={`Transcript at ${clock(turn.timestamp)}`}
+              readOnly={editingDisabled}
+              onChange={next => onTextChange(turn.id, next)}
+              onFocusChange={focused => onEditingChange(turn.id, focused)}
+              onUnsavedChange={unsaved => onUnsavedChange(turn.id, unsaved)}
+            />
+          ) : <p className={cn('whitespace-pre-wrap text-sm leading-relaxed text-af-text', isStreaming && 'opacity-80')}>{shown}</p>}
         </div>
       </div>
     </div>
@@ -267,9 +290,38 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   bottomInset = 0,
   textMode = 'tidy',
   colorIndices: givenColorIndices,
+  onTextChange,
+  editingDisabled = false,
 }) => {
   const userName = useUserName();
-  const turns = useMemo(() => mergeTurns(segments), [segments]);
+  // Editable words keep their segment identity/timing; a merged string cannot
+  // be written back to multiple native segments without guessing boundaries.
+  const turns = useMemo(() => onTextChange
+    ? segments.map(segment => ({ ...segment, memberIds: [segment.id] }))
+    : mergeTurns(segments), [segments, onTextChange]);
+  const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
+  const [unsavedSegmentIds, setUnsavedSegmentIds] = useState<Set<string>>(() => new Set());
+  const editingIndex = editingSegmentId ? turns.findIndex(turn => turn.id === editingSegmentId) : -1;
+  const onEditingChange = useCallback((id: string, focused: boolean) => {
+    setEditingSegmentId(current => focused ? id : current === id ? null : current);
+  }, []);
+  const onUnsavedChange = useCallback((id: string, unsaved: boolean) => {
+    setUnsavedSegmentIds(current => {
+      if (current.has(id) === unsaved) return current;
+      const next = new Set(current);
+      if (unsaved) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+  const pinnedIndices = useMemo(() => turns.flatMap((turn, index) =>
+    index === editingIndex || unsavedSegmentIds.has(turn.id) ? [index] : []), [turns, editingIndex, unsavedSegmentIds]);
+  const rangeExtractor = useCallback((range: Parameters<typeof defaultRangeExtractor>[0]) => {
+    const indices = defaultRangeExtractor(range);
+    // Pin a focused field even when it leaves the overscan range. Virtualizer
+    // unmounting must not destroy a selection, IME composition, or failed draft.
+    return pinnedIndices.length === 0 ? indices : [...new Set([...indices, ...pinnedIndices])].sort((a, b) => a - b);
+  }, [pinnedIndices]);
   // One colour per speaker in first-spoken order, so a renamed speaker keeps theirs.
   const ownColorIndices = useMemo(
     () => speakerColorIndexMap(turns.map((turn) => turn.speaker ?? '').filter(Boolean)),
@@ -290,6 +342,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     // height and overlapped the bubble above.
     getItemKey: (index) => turns[index]?.id ?? index,
     overscan: 10,
+    rangeExtractor,
     onChange: () => startTransition(() => rerender()),
   });
 
@@ -299,12 +352,14 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     isRecording,
     isPaused,
     virtualizer,
-    virtualizationThreshold: VIRTUALIZATION_THRESHOLD,
-    disableAutoScroll,
+    virtualizationThreshold: onTextChange ? 0 : VIRTUALIZATION_THRESHOLD,
+    disableAutoScroll: disableAutoScroll || editingSegmentId !== null,
   });
 
-  const { streamingSegmentId, getDisplayText } = useTranscriptStreaming(turns, isRecording, enableStreaming);
-  const useVirtualization = turns.length >= VIRTUALIZATION_THRESHOLD;
+  const { streamingSegmentId, getDisplayText } = useTranscriptStreaming(turns, isRecording, enableStreaming && !onTextChange);
+  // Keep one rendering tree from the first editable line: crossing the normal
+  // ten-row threshold would otherwise remount the focused textarea.
+  const useVirtualization = !!onTextChange || turns.length >= VIRTUALIZATION_THRESHOLD;
   const activeIndex = useMemo(() => activeTurnIndex(turns, playbackTime), [turns, playbackTime]);
   const flashIndex = useMemo(
     () => (highlightSegmentId ? turns.findIndex((turn) => turn.memberIds.includes(highlightSegmentId)) : -1),
@@ -385,6 +440,10 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
       onRenameSpeaker={onRenameSpeaker}
       onMergeSpeaker={onMergeSpeaker}
       onSeek={onSeek}
+      onTextChange={onTextChange}
+      editingDisabled={editingDisabled}
+      onEditingChange={onEditingChange}
+      onUnsavedChange={onUnsavedChange}
     />
   );
 

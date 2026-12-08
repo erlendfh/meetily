@@ -11,6 +11,7 @@ import { indexedDBService } from '@/services/indexedDBService';
 import { transcriptSourceType } from '@/lib/transcript-source';
 import { isUserSpeaker, speakerColorIndexMap, speakerKey } from '@/utils/speakerUtils';
 import { activeSpeakerMeeting, editedSpeaker, persistSpeakerRename, persistTurnSpeaker } from '@/lib/live-speaker-edits';
+import { applyTranscriptTextEdits, persistTranscriptText } from '@/lib/live-transcript-edits';
 
 interface TranscriptContextType {
   transcripts: Transcript[];
@@ -27,6 +28,7 @@ interface TranscriptContextType {
   speakerMap: Record<string, string>;
   renameSpeaker: (oldName: string, newName: string) => void;
   reassignSegment: (segmentId: string, newSpeaker: string) => void;
+  editTranscriptText: (segmentId: string, text: string) => void;
   mergeSpeakers: (sourceSpeaker: string, targetSpeaker: string) => void;
 }
 
@@ -285,7 +287,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
           const newTranscript: Transcript = {
             id: `${Date.now()}-${transcriptCounter++}`,
-            text: update.text,
+            text: applyTranscriptTextEdits(activeSpeakerMeeting(), [update])[0].text,
             timestamp: update.timestamp,
             sequence_id: update.sequence_id,
             chunk_start_time: update.chunk_start_time,
@@ -356,7 +358,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           console.log(`[Reload Sync] Retrieved ${history.length} transcript segments from backend`);
 
           // Convert backend format to frontend Transcript format
-          const formattedTranscripts: Transcript[] = history.map((segment: any) => ({
+          const formattedTranscripts: Transcript[] = applyTranscriptTextEdits(activeSpeakerMeeting(), history).map((segment: any) => ({
             id: segment.id,
             text: segment.text,
             timestamp: segment.display_time, // Use display_time for UI
@@ -373,7 +375,19 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             source_type: transcriptSourceType(segment),
           }));
 
-          setTranscripts(formattedTranscripts);
+          // Live events can arrive while history IPC is pending. Preserve their
+          // UI IDs (and therefore focused editors), and never drop newer lines.
+          setTranscripts(previous => {
+            const currentBySequence = new Map(previous.map(line => [line.sequence_id, line]));
+            const historySequences = new Set(formattedTranscripts.map(line => line.sequence_id));
+            return [
+              ...formattedTranscripts.map(line => {
+                const current = currentBySequence.get(line.sequence_id);
+                return current ? (current.is_partial ? { ...line, id: current.id } : current) : line;
+              }),
+              ...previous.filter(line => !historySequences.has(line.sequence_id)),
+            ].sort((a, b) => (a.audio_start_time ?? 0) - (b.audio_start_time ?? 0) || (a.sequence_id ?? 0) - (b.sequence_id ?? 0));
+          });
           console.log('[Reload Sync] ✅ Transcript history synced successfully');
 
           // Fetch meeting name from backend
@@ -406,7 +420,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
     const newTranscript: Transcript = {
       id: update.sequence_id ? update.sequence_id.toString() : Date.now().toString(),
-      text: update.text,
+      text: applyTranscriptTextEdits(activeSpeakerMeeting(), [update])[0].text,
       timestamp: update.timestamp,
       sequence_id: update.sequence_id || 0,
       chunk_start_time: update.chunk_start_time,
@@ -445,6 +459,18 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
       return sorted;
     });
+  }, []);
+
+  const editTranscriptText = useCallback((segmentId: string, text: string) => {
+    const meetingId = activeSpeakerMeeting();
+    const segment = transcriptsRef.current.find(line => line.id === segmentId);
+    if (!meetingId || !segment || segment.is_partial || segment.sequence_id === undefined) {
+      throw new Error('Only completed transcript segments can be corrected.');
+    }
+    persistTranscriptText(meetingId, segment.sequence_id, text);
+    // Stop can read this ref in the same event turn, before React renders.
+    transcriptsRef.current = transcriptsRef.current.map(line => line.id === segmentId ? { ...line, text } : line);
+    setTranscripts(previous => previous.map(line => line.id === segmentId ? { ...line, text } : line));
   }, []);
 
   // Copy transcript to clipboard with recording-relative timestamps
@@ -645,6 +671,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     speakerMap,
     renameSpeaker,
     reassignSegment,
+    editTranscriptText,
     mergeSpeakers,
   };
 

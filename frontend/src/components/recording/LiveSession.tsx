@@ -50,6 +50,7 @@ export function LiveSession({
     detectedSpeakers,
     renameSpeaker,
     reassignSegment,
+    editTranscriptText,
     mergeSpeakers,
     copyTranscript,
     meetingTitle,
@@ -156,6 +157,7 @@ export function LiveSession({
         endTime: t.audio_end_time,
         text: t.text,
         confidence: t.confidence,
+        isPartial: t.is_partial,
         speaker: t.speaker,
       })),
     [transcripts],
@@ -257,6 +259,8 @@ export function LiveSession({
             isStopping={isStopping}
             enableStreaming={isRecording && !isPaused}
             showConfidence
+            onTextChange={editTranscriptText}
+            editingDisabled={isStopping || isProcessingStop}
             onRenameSpeaker={(speaker, segmentId) => setIdentity({ speaker, transcriptId: segmentId || null })}
             onMergeSpeaker={(speaker) => setIdentity({ speaker, transcriptId: null })}
             highlightSegmentId={highlight}

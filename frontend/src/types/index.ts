@@ -128,6 +128,8 @@ export interface TranscriptSegmentData {
   endTime?: number; // audio_end_time in seconds
   text: string;
   confidence?: number;
+  /** In-progress recognition must stay read-only. */
+  isPartial?: boolean;
   /**
    * Display label for who spoke. Either "Speaker N" from diarization (live via
    * `diarization::online`, or persisted by the Speakers action), or the legacy

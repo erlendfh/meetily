@@ -154,6 +154,36 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 | `audio/recording_saver.rs`, `audio/incremental_saver.rs` | Persistent transcript/source hints and recording tracks. A displayed rename alone does not update every save path. |
 | `frontend/src/contexts/TranscriptContext.tsx` | Frontend transcript events, ordering/buffering, local recovery, and live state. |
 
+Completed live segments are directly editable in `recording/LiveSession.tsx` →
+`VirtualizedTranscriptView.tsx` → `EditableTranscriptText.tsx`, including while
+paused. Editable views retain individual segment boundaries and virtualize from
+the first row; focused rows and failed drafts are pinned in the virtualizer range and automatic
+scrolling pauses until blur. Partial recognition remains read-only. Editing
+shows the full original words even when the unfocused display hides fillers.
+`TranscriptContext.editTranscriptText` persists each input synchronously through
+`lib/live-transcript-edits.ts`, keyed by recovery meeting ID/native sequence ID,
+before updating state and the immediate Stop snapshot. This browser-local overlay
+also applies to native history after reload and to incoming events, so changing
+UI IDs cannot lose corrections. Late history merges by sequence, retaining the
+existing UI IDs and newer live lines to preserve an active editor.
+`useRecordingStop` and `useTranscriptRecovery`
+apply it before the existing speaker-edit save and clear it only after successful
+SQLite save; recovery previews also show corrected text. Speaker/source labels,
+row identity and recording-relative seconds are untouched. Native history and
+the recording folder's raw `transcripts.json` keep the recognition output; the
+saved SQLite transcript contains corrections. Explicit post-call enhancement
+replaces text corrections, as the handoff explains; Keep live transcript retains
+them. Saved meeting text editing is outside this change.
+Synthetic coverage: `tests/lib/live-transcript-edits.test.ts` and the isolated
+`tests/transcript-editing/{context,view,recovery}.test.tsx` files cover sequence
+zero, meeting isolation, reload, input-before-blur/Stop, recovery, focused-row
+retention across incoming speech and the virtualization threshold, partial
+gating, and failed persistence. All 43 isolated frontend test files and the Next
+production build passed. The synthetic browser preview retained focus as ten
+segments arrived and showed the correction on the saved meeting after Stop and
+Keep live transcript. These checks do not qualify physical audio capture or an
+installed desktop build; native screenshot capture was unavailable for layout QA.
+
 ### Time and identity invariants
 
 - Recording duration uses a single monotonic clock in `audio/recording_state.rs`.

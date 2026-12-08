@@ -17,6 +17,7 @@ import { endLiveSession, finalLiveTitle, readLiveNotes, writeLiveTitle } from '@
 import { announceChange, saveMeetingNotes } from '@/lib/workspace-api';
 import { endAutomatedRecording } from '@/lib/meeting-automation';
 import { activeSpeakerMeeting, saveWithSpeakerEdits } from '@/lib/live-speaker-edits';
+import { saveWithTranscriptEdits } from '@/lib/live-transcript-edits';
 
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
@@ -269,15 +270,19 @@ export function useRecordingStop(
         try {
           // Lines go with their native labels and the call's speaker edits, so
           // merges made live can still be undone; the edits are cleared once saved.
-          const responseData = await saveWithSpeakerEdits(
+          const responseData = await saveWithTranscriptEdits(
             activeSpeakerMeeting(),
             freshTranscripts,
-            (lines, speakerEdits) => storageService.saveMeeting(
-              meetingName,
-              lines,
-              folderPath,
-              recordingStartedAt,
-              speakerEdits
+            correctedLines => saveWithSpeakerEdits(
+              activeSpeakerMeeting(),
+              correctedLines,
+              (lines, speakerEdits) => storageService.saveMeeting(
+                meetingName,
+                lines,
+                folderPath,
+                recordingStartedAt,
+                speakerEdits
+              )
             )
           );
 

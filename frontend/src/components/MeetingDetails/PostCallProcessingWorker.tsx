@@ -481,6 +481,7 @@ export function PostCallProcessingWorker({
             </>
           )}
           {error && <p className="text-sm text-af-danger">{error}</p>}
+          <p className="text-xs text-af-text-3">Enhancement creates a new transcript and replaces text corrections. Choose Keep live transcript to retain your corrections.</p>
           <div className={cn('flex items-center gap-2', isNemotron ? 'justify-center' : 'justify-end')}>
             <Button variant="ghost" onClick={() => { void continueWithLiveTranscript(); }}>
               Keep live transcript

@@ -14,6 +14,7 @@ import { toast } from 'sonner';
 import { announceChange } from '@/lib/workspace-api';
 import { saveWithSpeakerEdits } from '@/lib/live-speaker-edits';
 import { transcriptSourceType } from '@/lib/transcript-source';
+import { applyTranscriptTextEdits, clearTranscriptTextEdits, saveWithTranscriptEdits } from '@/lib/live-transcript-edits';
 
 interface AudioRecoveryStatus {
   status: string; // "success" | "partial" | "failed" | "none"
@@ -100,7 +101,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       const transcripts = await indexedDBService.getTranscripts(meetingId);
       // Sort by sequence ID
       transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
-      return transcripts;
+      return applyTranscriptTextEdits(meetingId, transcripts.map(line => ({ ...line, sequence_id: line.sequenceId })));
     } catch (error) {
       console.error('Failed to load meeting transcripts:', error);
       return [];
@@ -186,15 +187,19 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       }));
 
       // 6. Save to backend database using existing save utilities
-      const saveResponse = await saveWithSpeakerEdits(
+      const saveResponse = await saveWithTranscriptEdits(
         meetingId,
         formattedTranscripts,
-        (lines, speakerEdits) => storageService.saveMeeting(
-          metadata.title,
-          lines,
-          folderPath ?? null,
-          new Date(metadata.startTime).toISOString(),
-          speakerEdits
+        correctedLines => saveWithSpeakerEdits(
+          meetingId,
+          correctedLines,
+          (lines, speakerEdits) => storageService.saveMeeting(
+            metadata.title,
+            lines,
+            folderPath ?? null,
+            new Date(metadata.startTime).toISOString(),
+            speakerEdits
+          )
         )
       );
 
@@ -247,6 +252,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   const deleteRecoverableMeeting = useCallback(async (meetingId: string): Promise<void> => {
     try {
       await indexedDBService.deleteMeeting(meetingId);
+      clearTranscriptTextEdits(meetingId);
       setRecoverableMeetings(prev => prev.filter(m => m.meetingId !== meetingId));
     } catch (error) {
       console.error('Failed to delete meeting:', error);
