@@ -57,8 +57,7 @@ fn load_bundled_template(template_id: &str) -> Option<String> {
 ///
 /// # Returns
 /// The template JSON content if found, None otherwise
-fn load_custom_template(template_id: &str) -> Option<String> {
-    let custom_dir = get_custom_templates_dir()?;
+fn load_custom_template(custom_dir: &std::path::Path, template_id: &str) -> Option<String> {
     let template_path = custom_dir.join(format!("{}.json", template_id));
 
     debug!("Checking for custom template at: {:?}", template_path);
@@ -89,10 +88,23 @@ fn load_custom_template(template_id: &str) -> Option<String> {
 /// # Returns
 /// Parsed and validated Template struct
 pub fn get_template(template_id: &str) -> Result<Template, String> {
+    let dir = get_custom_templates_dir()
+        .ok_or_else(|| "Could not resolve custom templates directory".to_string())?;
+    get_template_from(template_id, &dir)
+}
+
+fn is_safe_template_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains(['/', '\\', ':', '\0'])
+}
+
+fn get_template_from(template_id: &str, custom_dir: &std::path::Path) -> Result<Template, String> {
+    if !is_safe_template_id(template_id) {
+        return Err("Invalid template id".to_string());
+    }
     info!("Loading template: {}", template_id);
 
     // Try custom template first, then bundled, then built-in
-    let json_content = if let Some(custom_content) = load_custom_template(template_id) {
+    let json_content = if let Some(custom_content) = load_custom_template(custom_dir, template_id) {
         debug!("Using custom template for '{}'", template_id);
         custom_content
     } else if let Some(bundled_content) = load_bundled_template(template_id) {
@@ -150,7 +162,7 @@ pub fn list_template_ids() -> Vec<String> {
                         for entry in entries.flatten() {
                             if let Some(filename) = entry.file_name().to_str() {
                                 if filename.ends_with(".json") {
-                                    let id = filename.trim_end_matches(".json").to_string();
+                                    let id = filename.strip_suffix(".json").unwrap().to_string();
                                     if !ids.contains(&id) {
                                         ids.push(id);
                                     }
@@ -174,7 +186,7 @@ pub fn list_template_ids() -> Vec<String> {
                     for entry in entries.flatten() {
                         if let Some(filename) = entry.file_name().to_str() {
                             if filename.ends_with(".json") {
-                                let id = filename.trim_end_matches(".json").to_string();
+                                let id = filename.strip_suffix(".json").unwrap().to_string();
                                 if !ids.contains(&id) {
                                     ids.push(id);
                                 }
@@ -213,31 +225,49 @@ fn sanitize_template_id(id: &str) -> String {
 /// Validates the JSON against the Template schema before writing.
 /// Returns the sanitized template id that was written.
 pub fn save_custom_template(template_id: &str, json_content: &str) -> Result<String, String> {
-    // Validate against the schema first so we never persist invalid templates
-    let _template = validate_and_parse_template(json_content)?;
-
-    let safe_id = sanitize_template_id(template_id);
+    let safe_id = resolve_template_id(template_id);
     if safe_id.is_empty() {
         return Err("Template id must contain at least one alphanumeric character".to_string());
     }
 
     let dir = get_custom_templates_dir()
         .ok_or_else(|| "Could not resolve custom templates directory".to_string())?;
-    std::fs::create_dir_all(&dir)
+    write_custom_template(&dir, &safe_id, json_content)?;
+    Ok(safe_id)
+}
+
+// Preserve IDs discovered on disk, including manually installed templates.
+fn resolve_template_id(id: &str) -> String {
+    if is_safe_template_id(id) && list_template_ids().iter().any(|existing| existing == id) {
+        return id.to_string();
+    }
+    sanitize_template_id(id)
+}
+
+fn write_custom_template(dir: &std::path::Path, id: &str, json_content: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    validate_and_parse_template(json_content)?;
+    std::fs::create_dir_all(dir)
         .map_err(|e| format!("Failed to create templates directory: {}", e))?;
 
-    let path = dir.join(format!("{}.json", safe_id));
-    std::fs::write(&path, json_content)
+    // Publish only a complete file so summary generation can read during an edit.
+    let path = dir.join(format!("{}.json", id));
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("Failed to create temporary template: {}", e))?;
+    file.write_all(json_content.as_bytes())
         .map_err(|e| format!("Failed to write template file: {}", e))?;
+    file.persist(&path)
+        .map_err(|e| format!("Failed to publish template file: {}", e))?;
 
-    info!("Saved custom template '{}' to {:?}", safe_id, path);
-    Ok(safe_id)
+    info!("Saved custom template '{}' to {:?}", id, path);
+    Ok(())
 }
 
 /// Delete a custom template from the user's templates directory.
 /// Built-in/bundled templates cannot be deleted (only user overrides).
 pub fn delete_custom_template(template_id: &str) -> Result<(), String> {
-    let safe_id = sanitize_template_id(template_id);
+    let safe_id = resolve_template_id(template_id);
     let dir = get_custom_templates_dir()
         .ok_or_else(|| "Could not resolve custom templates directory".to_string())?;
     let path = dir.join(format!("{}.json", safe_id));
@@ -254,9 +284,11 @@ pub fn delete_custom_template(template_id: &str) -> Result<(), String> {
 
 /// Returns true if the given template id has a user-defined custom override on disk.
 pub fn is_custom_template(template_id: &str) -> bool {
-    let safe_id = sanitize_template_id(template_id);
+    if !is_safe_template_id(template_id) {
+        return false;
+    }
     get_custom_templates_dir()
-        .map(|d| d.join(format!("{}.json", safe_id)).exists())
+        .map(|d| d.join(format!("{}.json", template_id)).exists())
         .unwrap_or(false)
 }
 
@@ -283,6 +315,24 @@ pub fn list_templates() -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_override_takes_precedence_and_preserves_format_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "daily_standup";
+        let original = get_template_from(id, dir.path()).unwrap();
+        let mut edited = original.clone();
+        edited.name = "Renamed standup".into();
+        edited.sections[0].example_item_format = Some("- Example".into());
+        write_custom_template(dir.path(), id, &serde_json::to_string(&edited).unwrap()).unwrap();
+
+        let resolved = get_template_from(id, dir.path()).unwrap();
+        assert_eq!(resolved.name, edited.name);
+        assert_eq!(resolved.sections[0].example_item_format.as_deref(), Some("- Example"));
+
+        std::fs::remove_file(dir.path().join("daily_standup.json")).unwrap();
+        assert_eq!(get_template_from(id, dir.path()).unwrap().name, original.name);
+    }
 
     #[test]
     fn test_get_builtin_template() {

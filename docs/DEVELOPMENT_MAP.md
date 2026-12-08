@@ -636,3 +636,20 @@ Native tests, from `frontend/src-tauri`: `cargo test -p meetily --lib echo_cance
 and the same with `pipeline` and `retranscription` as filters. Frontend, in its own
 Bun process: `tests/labs-echo-cancellation.test.ts` (and `tests/labs.test.ts`
 separately). Feature note: [LABS_MACWHISPER_FEATURES.md](LABS_MACWHISPER_FEATURES.md).
+
+### Summary template editing
+
+The meeting document's summary menu opens `TemplateEditorModal.tsx`. Its Edit
+action uses `useTemplates.ts` and `api_get_template_details` to load the effective
+template, including section prompts and formatting hints. Saves keep the loaded
+ID even if the display name changes. The native template loader publishes a
+complete JSON file in the local data directory, which takes precedence over
+bundled and embedded copies. Deleting a local override reveals the packaged
+template again. Section formatting hints survive edits and can be changed in
+the template JSON on disk.
+
+The native `summary::templates` tests include a temporary-directory regression
+for override precedence, formatting-hint preservation, and fallback after
+removing the local file. All 12 native template tests passed on macOS. In the
+development browser preview, loading, saving, updating, and deleting an override
+restored the original template. Preview edits are kept in memory.

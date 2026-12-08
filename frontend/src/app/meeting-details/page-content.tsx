@@ -559,6 +559,7 @@ export default function PageContent({
         open={templateEditorOpen}
         onClose={() => setTemplateEditorOpen(false)}
         availableTemplates={templates.availableTemplates}
+        onLoad={templates.loadTemplate}
         onSave={templates.saveCustomTemplate}
         onDelete={templates.deleteCustomTemplate}
       />

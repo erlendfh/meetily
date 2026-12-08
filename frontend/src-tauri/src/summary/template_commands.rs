@@ -14,6 +14,7 @@ pub struct TemplateInfo {
 
     /// Brief description of the template's purpose
     pub description: String,
+    pub is_custom: bool,
 }
 
 /// Detailed template structure for preview/debugging
@@ -30,6 +31,9 @@ pub struct TemplateDetails {
 
     /// List of section titles in order
     pub sections: Vec<String>,
+
+    /// Full editable template, including section instructions and formatting hints.
+    pub template: templates::Template,
 }
 
 /// Lists all available templates
@@ -50,6 +54,7 @@ pub async fn api_list_templates<R: Runtime>(
     let template_infos: Vec<TemplateInfo> = templates
         .into_iter()
         .map(|(id, name, description)| TemplateInfo {
+            is_custom: templates::is_custom_template(&id),
             id,
             name,
             description,
@@ -85,9 +90,10 @@ pub async fn api_get_template_details<R: Runtime>(
 
     let details = TemplateDetails {
         id: template_id,
-        name: template.name,
-        description: template.description,
+        name: template.name.clone(),
+        description: template.description.clone(),
         sections: section_titles,
+        template,
     };
 
     info!("Retrieved template details for '{}'", details.name);

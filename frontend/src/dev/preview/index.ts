@@ -13,6 +13,18 @@ import * as fx from './fixtures';
 import { handleLiveCommand } from './live';
 import { CUSTOM_CHROME_CLASS } from '@/lib/window-chrome';
 
+import standardMeeting from '../../../src-tauri/templates/standard_meeting.json';
+import dailyStandup from '../../../src-tauri/templates/daily_standup.json';
+import salesCall from '../../../src-tauri/templates/sales_marketing_client_call.json';
+import type { TemplateDraft } from '@/hooks/meeting-details/useTemplates';
+
+const builtinTemplates = new Map<string, { name: string; description: string; sections: Array<{ title: string }> }>([
+  ['standard_meeting', standardMeeting],
+  ['daily_standup', dailyStandup],
+  ['sales_call', salesCall],
+]);
+const customTemplates = new Map<string, TemplateDraft>();
+
 type Args = Record<string, any>;
 
 interface ActionItemRow {
@@ -469,11 +481,24 @@ function handle(cmd: string, args: Args): unknown {
     case 'api_get_transcript_config':
       return { provider: 'parakeet', model: 'parakeet-tdt-0.6b-v3-int8', apiKey: null };
     case 'api_list_templates':
-      return [
-        { id: 'standard_meeting', name: 'Standard meeting', description: 'Summary, decisions, action items' },
-        { id: 'daily_standup', name: 'Daily standup', description: 'Updates and blockers' },
-        { id: 'sales_call', name: 'Sales call', description: 'Needs, objections, next steps' },
-      ];
+      return Array.from(new Map([...builtinTemplates, ...customTemplates]), ([id, template]) => ({
+        id,
+        name: template.name,
+        description: template.description,
+        is_custom: customTemplates.has(id),
+      }));
+    case 'api_get_template_details': {
+      const id = args.templateId;
+      const template = customTemplates.get(id) ?? builtinTemplates.get(id);
+      if (!template) throw new Error('Template not found');
+      return { id, name: template.name, description: template.description, sections: template.sections.map((section) => section.title), template };
+    }
+    case 'api_save_custom_template':
+      customTemplates.set(args.templateId, JSON.parse(args.templateJson));
+      return args.templateId;
+    case 'api_delete_custom_template':
+      customTemplates.delete(args.templateId);
+      return null;
     case 'diarization_models_available':
       return true;
     case 'diarization_get_status': {

@@ -3,21 +3,32 @@ import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import Analytics from '@/lib/analytics';
 
+export interface TemplateInfo {
+  id: string;
+  name: string;
+  description: string;
+  is_custom: boolean;
+}
+
+export interface TemplateDraft {
+  name: string;
+  description: string;
+  sections: Array<{
+    title: string;
+    instruction: string;
+    format: 'paragraph' | 'list' | 'table' | 'string';
+    item_format?: string;
+    example_item_format?: string;
+  }>;
+}
+
 export function useTemplates() {
-  const [availableTemplates, setAvailableTemplates] = useState<Array<{
-    id: string;
-    name: string;
-    description: string;
-  }>>([]);
+  const [availableTemplates, setAvailableTemplates] = useState<TemplateInfo[]>([]);
   const [selectedTemplate, setSelectedTemplate] = useState<string>('standard_meeting');
 
   const refreshTemplates = useCallback(async () => {
     try {
-      const templates = await invokeTauri('api_list_templates') as Array<{
-        id: string;
-        name: string;
-        description: string;
-      }>;
+      const templates = await invokeTauri<TemplateInfo[]>('api_list_templates');
       setAvailableTemplates(templates);
       return templates;
     } catch (error) {
@@ -45,17 +56,14 @@ export function useTemplates() {
   // Delete a custom template (built-ins are not deletable).
   const deleteCustomTemplate = useCallback(async (templateId: string) => {
     await invokeTauri('api_delete_custom_template', { templateId });
-    await refreshTemplates();
+    const remaining = await refreshTemplates();
     Analytics.trackFeatureUsed('template_deleted');
-    if (selectedTemplate === templateId) setSelectedTemplate('standard_meeting');
+    if (selectedTemplate === templateId && !remaining.some((template) => template.id === templateId)) setSelectedTemplate('standard_meeting');
   }, [refreshTemplates, selectedTemplate]);
 
-  const isCustomTemplate = useCallback(async (templateId: string): Promise<boolean> => {
-    try {
-      return await invokeTauri('api_is_custom_template', { templateId }) as boolean;
-    } catch {
-      return false;
-    }
+  const loadTemplate = useCallback(async (templateId: string) => {
+    const details = await invokeTauri<{ template: TemplateDraft }>('api_get_template_details', { templateId });
+    return details.template;
   }, []);
 
   // Handle template selection
@@ -74,6 +82,6 @@ export function useTemplates() {
     refreshTemplates,
     saveCustomTemplate,
     deleteCustomTemplate,
-    isCustomTemplate,
+    loadTemplate,
   };
 }
