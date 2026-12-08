@@ -108,6 +108,7 @@ export function SpeakerIdentityDialog({
         const kept = people.some((person) => person.displayName.toLowerCase() === current.toLowerCase());
         toast.success('Name removed', {
           description: `Lines are now labelled ${result.speaker}.${kept ? ` ${current} is still in your contacts.` : ''}`,
+          action: undoToastAction(meetingId, result, onUndone),
         });
       } else {
         const shown = result.speaker === 'You' ? displaySpeaker('You', userName) : result.speaker;

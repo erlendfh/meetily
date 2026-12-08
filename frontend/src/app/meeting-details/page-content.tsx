@@ -375,8 +375,10 @@ export default function PageContent({
 
   const markMe = async (speaker: string) => {
     try {
-      await invoke('rename_meeting_speaker', { meetingId: meeting.id, from: speaker, to: 'You' });
-      toast.success(`${speaker} is now you`);
+      const result = await invoke<UndoableSpeakerChange | null>('rename_meeting_speaker', { meetingId: meeting.id, from: speaker, to: 'You' });
+      toast.success(`${speaker} is now you`, {
+        action: undoToastAction(meeting.id, result, () => refreshAfterSpeakerChange()),
+      });
       await refreshAfterSpeakerChange({ from: speaker, to: 'You', removedName: false });
     } catch (error) {
       toast.error('Could not update the speaker', { description: error instanceof Error ? error.message : String(error) });

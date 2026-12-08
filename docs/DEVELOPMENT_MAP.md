@@ -328,7 +328,11 @@ saves the **post-call** default; it must not replace the live Parakeet selection
   - Undo UI: `src/lib/speaker-undo.ts` (invoke wrappers and the toast action),
     `components/people/RecentMerges.tsx` (list on the meeting page) and the
     toast wiring in `meeting-details/page-content.tsx` and
-    `SpeakerIdentityDialog.tsx`.
+    `SpeakerIdentityDialog.tsx`. The saved-meeting person card's **This is me**
+    shortcut uses the returned merge metadata for its toast too. **Remove name**
+    with **Just this line** uses the returned reassignment metadata; removing a
+    name across the meeting is a rename/unlink and has no Undo. Successful toast
+    Undo refreshes the transcript, people, and Recent merges through the parent.
   - Tests. Native, from `frontend/src-tauri`: `cargo test -p meetily --lib
     voices`, and the same with `person`, `transcript`, `database::manager`,
     `retranscription` and `diarization` as filters (merge/undo/cycles, cache
@@ -336,10 +340,14 @@ saves the **post-call** default; it must not replace the live Parakeet selection
     0.2.6-shaped database, no orphans with foreign keys off). Frontend, each in
     its own Bun process like the rest: `tests/diarization/undo-toast.test.tsx`,
     `tests/diarization/recent-merges.test.tsx`,
+    `tests/diarization/mark-me-undo.test.tsx` (person-card shortcut, conditional
+    Undo, refresh after success, and error handling),
     `tests/lib/save-speaker-edits.test.ts` and the existing
     `tests/lib/live-speaker-edits.test.ts`.
   - Limits: undo covers whole-meeting voice merges and single-line moves, not
-    renames, name removal or contact merges. A diarization rerun or
+    renames, whole-meeting name removal or contact merges. Single-line Undo is
+    available only in its toast; Recent merges lists only whole-meeting merges.
+    Live edit toasts still have no Undo action. A diarization rerun or
     retranscription drops merges between generated voices. `person.rs` readers
     (`global_search`, `list_people`, `get_profile`, `load_person_context`,
     `person_groups`) still read the `person_speakers` view; move them before
