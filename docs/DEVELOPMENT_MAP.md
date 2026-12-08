@@ -698,3 +698,37 @@ development browser preview, loading, saving, updating, and deleting an override
 restored the original template. The preview also verified the section controls
 on hover and focus, both move directions, insertion, and saved order after
 reopening. Preview edits are kept in memory.
+
+### Saved meeting notes in generated summaries
+
+`summary/service.rs::SummaryService::process_transcript_background` snapshots
+the requested meeting's Markdown through
+`MeetingNotesRepository::get` before provider setup and cache lookup. Missing or
+blank Markdown behaves as no notes; a read error marks the existing summary
+process failed and emits the usual error progress event. `summary/processor.rs`
+keeps notes in a separate `<meeting_notes>` section from transcript chunks and
+custom context. The final report system prompt treats transcript and notes as
+untrusted meeting content, and notes-only details should not be attributed to
+recorded speech. Chunked transcript summarization adds notes once to the final
+report prompt, not to each transcript chunk. Local summary context budgets cap
+notes at approximately 20% of the available threshold, with an explicit
+truncation marker. Transcript language detection continues to use transcript
+text alone.
+
+`SummaryCacheSource` stores a SHA-256 fingerprint of the normalized notes text,
+so adding, editing, or clearing notes invalidates cached English summaries used
+for translation without persisting note text in cache metadata. Targeted native
+coverage: processor prompt separation, empty-note behavior, local budget limits,
+and note-aware chunk selection (`summary::processor::tests::final_report`,
+`local_chunk_decision_accounts_for_notes_but_cloud_stays_single_pass`); translation
+cache invalidation and raw-text exclusion
+(`summary::service::tests::changed_or_cleared_notes_reject_cached_english` and
+`test_changed_summary_inputs_reject_cache`). Missing/blank note behavior is
+covered by `summary::service::tests::blank_or_missing_saved_notes_preserve_transcript_only_mode`;
+repository scoping, missing rows, and read errors are covered by
+`database::repositories::meeting_notes::tests`. Run each filter from
+`frontend/src-tauri` with `cargo test -p meetily --lib <filter>`. These are
+synthetic unit checks and require no model/audio fixtures. Only saved notes
+present when the summary run begins are included; unsaved editor drafts and
+mid-run edits are outside this path. Provider output quality and existing
+provider context limits remain in effect.

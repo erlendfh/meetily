@@ -1,5 +1,6 @@
 use crate::database::repositories::{
-    meeting::MeetingsRepository, setting::SettingsRepository, summary::SummaryProcessesRepository,
+    meeting::MeetingsRepository, meeting_notes::MeetingNotesRepository,
+    setting::SettingsRepository, summary::SummaryProcessesRepository,
 };
 use crate::summary::llm_client::LLMProvider;
 use crate::summary::language_detection::detect_summary_language;
@@ -17,6 +18,7 @@ use tauri::{AppHandle, Emitter};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use once_cell::sync::Lazy;
+use sha2::{Digest, Sha256};
 
 // Global cache for model metadata (5 minute TTL)
 static METADATA_CACHE: Lazy<ModelMetadataCache> = Lazy::new(|| {
@@ -62,6 +64,7 @@ const ENGLISH_CACHE_FIELD: &str = "english_cache";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SummaryCacheSource {
     transcript_fingerprint: String,
+    notes_fingerprint: String,
     custom_prompt_fingerprint: String,
     template_id: String,
     template_fingerprint: String,
@@ -94,6 +97,10 @@ fn stable_text_fingerprint(text: &str) -> String {
     format!("{:016x}:{}", hash, text.len())
 }
 
+fn usable_meeting_notes(markdown: Option<String>) -> Option<String> {
+    markdown.filter(|markdown| !markdown.trim().is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_summary_cache_source(
     text: &str,
@@ -108,9 +115,14 @@ fn build_summary_cache_source(
     max_tokens: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
+    meeting_notes: Option<&str>,
 ) -> SummaryCacheSource {
+    let notes = meeting_notes
+        .filter(|notes| !notes.trim().is_empty())
+        .unwrap_or_default();
     SummaryCacheSource {
         transcript_fingerprint: stable_text_fingerprint(text),
+        notes_fingerprint: format!("{:x}", Sha256::digest(notes.as_bytes())),
         custom_prompt_fingerprint: stable_text_fingerprint(custom_prompt),
         template_id: template_id.to_string(),
         template_fingerprint: template_fingerprint.to_string(),
@@ -361,6 +373,16 @@ impl SummaryService {
         };
         emit_progress("preparing", "Preparing transcript…", None);
 
+        let meeting_notes = match MeetingNotesRepository::get(&pool, &meeting_id).await {
+            Ok(notes) => usable_meeting_notes(notes.and_then(|notes| notes.markdown)),
+            Err(error) => {
+                let message = format!("Failed to load meeting notes: {error}");
+                Self::update_process_failed(&pool, &meeting_id, &message).await;
+                emit_progress("error", &message, None);
+                return;
+            }
+        };
+
         // Parse provider
         let provider = match LLMProvider::from_str(&model_provider) {
             Ok(p) => p,
@@ -567,6 +589,7 @@ impl SummaryService {
             final_max_tokens,
             custom_openai_temperature,
             custom_openai_top_p,
+            meeting_notes.as_deref(),
         );
 
         let cached_english = match SummaryProcessesRepository::get_summary_data(&pool, &meeting_id).await {
@@ -609,6 +632,7 @@ impl SummaryService {
             &model_name,
             &final_api_key,
             &text,
+            meeting_notes.as_deref(),
             &custom_prompt,
             &template_id,
             &template,
@@ -846,6 +870,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -868,6 +893,16 @@ mod tests {
         assert_ne!(
             template_cache_fingerprint(&test_template("Summary")),
             template_cache_fingerprint(&test_template("Decisions"))
+        );
+    }
+
+    #[test]
+    fn blank_or_missing_saved_notes_preserve_transcript_only_mode() {
+        assert_eq!(usable_meeting_notes(None), None);
+        assert_eq!(usable_meeting_notes(Some(" \n ".to_string())), None);
+        assert_eq!(
+            usable_meeting_notes(Some("Keep this markdown\n".to_string())),
+            Some("Keep this markdown\n".to_string())
         );
     }
 
@@ -900,6 +935,62 @@ mod tests {
             extract_cached_english_markdown(&raw, &source, Some("de")).unwrap(),
             Some("# Meeting\n## Points\nHello".to_string())
         );
+    }
+
+    #[test]
+    fn changed_or_cleared_notes_reject_cached_english() {
+        let source = build_summary_cache_source(
+            "transcript body",
+            "custom prompt",
+            "standard_meeting",
+            &stable_text_fingerprint("standard template prompt"),
+            3700,
+            "ollama",
+            "gemma3:1b",
+            Some("http://localhost:11434"),
+            None,
+            None,
+            None,
+            None,
+            Some("saved notes"),
+        );
+        let raw = build_summary_result_json(
+            "# Reunion\n## Points\nBonjour",
+            "# Meeting\n## Points\nHello",
+            source.clone(),
+            Some("fr"),
+        )
+        .to_string();
+
+        assert!(!raw.contains("saved notes"));
+        assert_eq!(
+            extract_cached_english_markdown(&raw, &source, Some("de")).unwrap(),
+            Some("# Meeting\n## Points\nHello".to_string())
+        );
+
+        for changed_notes in [None, Some("edited notes"), Some(" ")] {
+            let changed_source = build_summary_cache_source(
+                "transcript body",
+                "custom prompt",
+                "standard_meeting",
+                &stable_text_fingerprint("standard template prompt"),
+                3700,
+                "ollama",
+                "gemma3:1b",
+                Some("http://localhost:11434"),
+                None,
+                None,
+                None,
+                None,
+                changed_notes,
+            );
+
+            assert_eq!(
+                extract_cached_english_markdown(&raw, &changed_source, Some("de")).unwrap(),
+                None,
+                "changed notes must invalidate translated-summary reuse"
+            );
+        }
     }
 
     #[test]
@@ -945,6 +1036,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             build_summary_cache_source(
                 "transcript body",
@@ -955,6 +1047,7 @@ mod tests {
                 "ollama",
                 "gemma3:1b",
                 Some("http://localhost:11434"),
+                None,
                 None,
                 None,
                 None,
@@ -973,6 +1066,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             build_summary_cache_source(
                 "transcript body",
@@ -983,6 +1077,7 @@ mod tests {
                 "openai",
                 "gemma3:1b",
                 Some("http://localhost:11434"),
+                None,
                 None,
                 None,
                 None,
@@ -1001,6 +1096,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             build_summary_cache_source(
                 "transcript body",
@@ -1011,6 +1107,7 @@ mod tests {
                 "ollama",
                 "gemma3:1b",
                 Some("http://localhost:11500"),
+                None,
                 None,
                 None,
                 None,
@@ -1029,6 +1126,7 @@ mod tests {
                 Some(2048),
                 Some(0.2),
                 Some(0.9),
+                None,
             ),
         ];
 

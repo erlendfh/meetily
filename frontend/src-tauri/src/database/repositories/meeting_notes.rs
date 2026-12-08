@@ -87,3 +87,63 @@ pub async fn api_save_meeting_notes(
             other => format!("Failed to save notes: {}", other),
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn notes_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE meeting_notes (
+                meeting_id TEXT PRIMARY KEY,
+                notes_markdown TEXT,
+                notes_json TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn get_returns_only_the_requested_meeting_notes_and_allows_missing_rows() {
+        let pool = notes_pool().await;
+        sqlx::query(
+            "INSERT INTO meeting_notes (meeting_id, notes_markdown, created_at, updated_at) \
+             VALUES ('meeting-a', 'A notes', 'now', 'now'), ('meeting-b', 'B notes', 'now', 'now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let requested = MeetingNotesRepository::get(&pool, "meeting-b")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requested.markdown.as_deref(), Some("B notes"));
+        assert!(MeetingNotesRepository::get(&pool, "missing")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn get_preserves_repository_read_errors() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+
+        assert!(MeetingNotesRepository::get(&pool, "meeting-a").await.is_err());
+    }
+}
