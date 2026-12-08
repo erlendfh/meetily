@@ -167,6 +167,10 @@ Treating that provider flag as UI finality previously made short Whisper segment
 read-only; the earlier synthetic preview always emitted false and missed it.
 True UI partial rows (if supplied separately) remain read-only. Editing
 shows the full original words even when the unfocused display hides fillers.
+Both default and Labs cleanup preserve Norwegian `er`; the English hesitation
+list previously hid that substantive word until focus. See the clean-transcript
+note in [LABS_MACWHISPER_FEATURES.md](LABS_MACWHISPER_FEATURES.md) and the Labs/view
+regressions for the display and derived-summary contract.
 `TranscriptContext.editTranscriptText` persists each input synchronously through
 `lib/live-transcript-edits.ts`, keyed by recovery meeting ID/native sequence ID,
 before updating state and the immediate Stop snapshot. This browser-local overlay

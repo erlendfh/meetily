@@ -53,7 +53,8 @@ export function saveLabsPreferences(value: LabsPreferences): void {
 // Only display text is changed. Persisted transcription and turn timestamps stay verbatim.
 export function cleanTranscriptText(text: string): string {
   const cleaned = text
-    .replace(/\b(?:uh+|um+|erm|er)\b[,\s]*/gi, '')
+    // Preserve `er`: a hesitation in English, but a substantive Norwegian verb.
+    .replace(/\b(?:uh+|um+|erm)\b[,\s]*/gi, '')
     .replace(/\b([\p{L}\p{N}]+)(?:\s+\1)\b/giu, (pair, word: string) =>
       ['no', 'yes', 'very', 'never'].includes(word.toLowerCase()) ? pair : word)
     .replace(/\s+([,.!?;:])/g, '$1')

@@ -76,3 +76,18 @@ test('saved-meeting errors are shown next to the text and leaving the field retr
   await act(async () => field.props.onBlur());
   expect(retryId).toBe('s0');
 });
+
+for (const textMode of ['tidy', 'clean', 'verbatim'] as const) {
+  test(`${textMode} preserves Norwegian words before, during, and after focusing the editor`, async () => {
+    const writes: string[] = [];
+    const norwegian = [{ id: 'no', timestamp: 0, text: 'Dette er en prøve.', speaker: 'You' }];
+    await act(async () => { root = create(<VirtualizedTranscriptView segments={norwegian} textMode={textMode} onTextChange={(_, text) => writes.push(text)} />); });
+    const field = root.root.findByType('textarea');
+    expect(field.props.value).toBe('Dette er en prøve.');
+    await act(async () => field.props.onFocus());
+    expect(field.props.value).toBe('Dette er en prøve.');
+    await act(async () => field.props.onBlur());
+    expect(field.props.value).toBe('Dette er en prøve.');
+    expect(writes).toEqual([]);
+  });
+}

@@ -13,4 +13,9 @@ describe('Labs clean transcript display', () => {
       .toBe('No no, that is very very important.');
     expect(cleanTranscriptText('You know the answer.')).toBe('You know the answer.');
   });
+
+  test('preserves Norwegian er as a substantive word rather than an English hesitation', () => {
+    expect(cleanTranscriptText('Dette er en prøve.')).toBe('Dette er en prøve.');
+    expect(cleanTranscriptText('Er dette riktig? Vi er her.')).toBe('Er dette riktig? Vi er her.');
+  });
 });

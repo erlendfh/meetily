@@ -100,7 +100,8 @@ function clock(seconds: number | undefined): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
-const FILLERS = /\b(?:uh|um|er|ah|hmm|hm|eh)\b[,\s]*/gi;
+// `er` is a Norwegian verb, so it cannot be removed as a generic hesitation.
+const FILLERS = /\b(?:uh|um|ah|hmm|hm|eh)\b[,\s]*/gi;
 
 function cleanFillers(text: string): string {
   return text.replace(FILLERS, ' ').replace(/\s+/g, ' ').trim();

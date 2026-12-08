@@ -162,6 +162,16 @@ version is derived at use time, so it does not suppress acoustic tokens,
 alter words in other languages, or claim a second timestamp track. More
 aggressive phrase removal and LLM rewriting would risk changing meaning.
 
+The default `tidy` renderer and Labs `clean` transform both preserve `er`.
+It is the Norwegian verb “is/are”, even though English uses it as a hesitation.
+Removing it made “Dette er en prøve” display as “Dette en prøve”; focusing the
+editor exposed the intact saved text. The shared renderer now retains it in
+all modes. `tests/labs.test.ts` and `tests/transcript-editing/view.test.tsx`
+cover Norwegian sentences and focus/blur without issuing a text-save operation.
+This is a display/derived-summary correction; saved transcription and timing
+are untouched. Existing summaries require explicit regeneration if their input
+had already lost the word through cleanup.
+
 ## Echo cancellation
 
 Status: implemented and unit-tested. Not qualified on real meetings. Not
