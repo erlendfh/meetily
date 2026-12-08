@@ -52,6 +52,10 @@ function MeetingDetailsContent() {
     loadedCount,
     loadMore,
     refetch,
+    editText,
+    flushText,
+    discardText,
+    textSaveErrors,
     error: transcriptError,
   } = usePaginatedTranscripts({ meetingId: meetingId || '' });
 
@@ -418,6 +422,10 @@ function MeetingDetailsContent() {
       await Promise.allSettled([fetchMeetingDetails(), refetchMeetings()]);
     }}
     onRefetchTranscripts={refetch}
+    onTranscriptTextChange={editText}
+    onTranscriptTextBlur={id => { void flushText(id); }}
+    onTranscriptTextDiscard={discardText}
+    transcriptTextErrors={textSaveErrors}
     // Pagination props for efficient transcript loading
     segments={segments}
     hasMore={hasMore}

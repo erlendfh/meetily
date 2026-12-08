@@ -752,7 +752,7 @@ impl From<crate::database::repositories::person::SpeakerRenameOutcome> for Meeti
 /// exported speaker labels follow the cache after a speaker edit. Best effort:
 /// the database is the source of truth and the file is regenerated on the next
 /// change.
-async fn mirror_transcripts_json(pool: &sqlx::SqlitePool, meeting_id: &str) {
+pub(crate) async fn mirror_transcripts_json(pool: &sqlx::SqlitePool, meeting_id: &str) {
     let folder: Option<String> = sqlx::query_scalar("SELECT folder_path FROM meetings WHERE id = ?")
         .bind(meeting_id)
         .fetch_optional(pool)

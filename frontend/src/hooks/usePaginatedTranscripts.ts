@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Transcript, MeetingMetadata, PaginatedTranscriptsResponse, TranscriptSegmentData } from "@/types";
+import { useSavedTranscriptEditing } from '@/hooks/useSavedTranscriptEditing';
 
 const DEFAULT_PAGE_SIZE = 100;
 
@@ -25,6 +26,10 @@ interface UsePaginatedTranscriptsReturn {
     loadMore: () => Promise<void>;
     reset: () => void;
     refetch: () => Promise<void>;
+    editText: (segmentId: string, text: string) => void;
+    flushText: (segmentId: string) => Promise<void>;
+    discardText: (segmentId: string) => Promise<void>;
+    textSaveErrors: Record<string, string>;
 }
 
 /**
@@ -59,7 +64,15 @@ export function usePaginatedTranscripts({
     const lastLoadTimeRef = useRef(0); // Debounce protection
     const requestGenerationRef = useRef(0);
     const activeMeetingIdRef = useRef(meetingId);
+    const textSaveVersion = useRef(0);
+    const savedTexts = useRef(new Map<string, { text: string; version: number }>());
     activeMeetingIdRef.current = meetingId;
+    const onTextSaved = useCallback((id: string, text: string) => {
+        if (activeMeetingIdRef.current !== meetingId) return;
+        savedTexts.current.set(id, { text, version: ++textSaveVersion.current });
+        setTranscripts(previous => previous.map(line => line.id === id ? { ...line, text } : line));
+    }, [meetingId]);
+    const editing = useSavedTranscriptEditing(meetingId, transcripts, onTextSaved);
 
     // Reset state when meeting changes
     const reset = useCallback(() => {
@@ -72,6 +85,8 @@ export function usePaginatedTranscripts({
         setHasMore(false);
         setError(null);
         offsetRef.current = 0;
+        savedTexts.current.clear();
+        textSaveVersion.current = 0;
     }, []);
 
     // Load meeting metadata
@@ -115,6 +130,7 @@ export function usePaginatedTranscripts({
     ): Promise<Transcript[]> => {
         if (!meetingId) return [];
         const requestMeetingId = meetingId;
+        const readTextVersion = textSaveVersion.current;
 
         try {
             const response = await invoke<PaginatedTranscriptsResponse>(
@@ -131,7 +147,12 @@ export function usePaginatedTranscripts({
                 requestGenerationRef.current !== expectedGeneration
             ) return [];
 
-            const newTranscripts = response.transcripts;
+            // A page/refetch may have read before a concurrent autosave committed.
+            // Keep commits newer than that read; later reads can trust SQLite.
+            const newTranscripts = response.transcripts.map(line => {
+                const saved = savedTexts.current.get(line.id);
+                return saved && saved.version > readTextVersion ? { ...line, text: saved.text } : line;
+            });
 
             if (append) {
                 setTranscripts(prev => {
@@ -203,6 +224,11 @@ export function usePaginatedTranscripts({
         }
     }, [meetingId, loadMetadata, loadTranscriptsAtOffset]);
 
+    const discardText = useCallback(async (id: string) => {
+        await editing.discardText(id);
+        await refetch();
+    }, [editing.discardText, refetch]);
+
     // Initial load
     useEffect(() => {
         if (!meetingId) {
@@ -235,14 +261,14 @@ export function usePaginatedTranscripts({
 
     // Convert to segments (memoized)
     const segments = useMemo(() =>
-        convertTranscriptsToSegments(transcripts),
-        [transcripts]
+        convertTranscriptsToSegments(editing.transcripts),
+        [editing.transcripts]
     );
 
     return {
         metadata,
         segments,
-        transcripts,
+        transcripts: editing.transcripts,
         isLoading,
         isLoadingMore,
         hasMore,
@@ -252,5 +278,9 @@ export function usePaginatedTranscripts({
         loadMore,
         reset,
         refetch,
+        editText: editing.editText,
+        flushText: editing.flushText,
+        discardText,
+        textSaveErrors: editing.textSaveErrors,
     };
 }

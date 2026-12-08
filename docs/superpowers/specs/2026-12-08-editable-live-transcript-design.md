@@ -1,14 +1,17 @@
-# Direct editing of completed live transcript segments
+# Direct editing of live and saved transcript segments
 
 The user wants to correct completed segments while recording by typing directly
-in the existing text boxes, without Edit, Save, or Cancel actions.
+in the existing text boxes, without Edit, Save, or Cancel actions. Follow-up:
+both live and saved meeting screens must be editable.
 
 ## Approach
 
 Use an always-available plain-text editor per completed segment. Keep individual
 segment boundaries in editable views rather than merging nearby fragments into
 one editable string: merging would make corrected words ambiguous against the
-original timing. Partial recognition stays read-only. The rest of the recorder,
+original timing. The recorder emits completed chunks once; Whisper's legacy
+`is_partial` flag denotes a short (<15 second) input window and is normalized
+to final at frontend ingestion. Genuine UI partials stay read-only. The rest of the recorder,
 including incoming speech, continues while editing; scrolling must not pull the
 focused editor away.
 
@@ -30,8 +33,14 @@ Use per-segment editing with a recording-scoped correction overlay instead.
 
 ## Scope and limits
 
-This change targets completed live segments, including while paused. Saved
-meeting editing is separate. The overlay is browser-local, like live speaker
+This change targets live segments, including while paused, and saved meeting
+segments. Saved text edits retain drafts by meeting/row ID and autosave with
+400 ms debounce plus immediate flush on blur/navigation. One native request per
+row owns a compare-and-set against the last committed text, with idempotent retry.
+Native failure retains the draft and shows an inline error. Database updates
+change only words and meeting.updated_at; the native command also mirrors the
+recording folder. A stale page read cannot replace a newer local save. Existing
+summaries stay as written until explicitly regenerated. The live overlay is browser-local, like live speaker
 edits; native history/audio remain original until the final database save.
 Explicit post-call retranscription replaces the transcript, including corrections;
 the handoff must say so, with Keep live transcript retaining corrections.

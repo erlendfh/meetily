@@ -110,7 +110,9 @@ export function handleLiveCommand(cmd: string, args: Record<string, any>): unkno
           source: speaker,
           sequence_id: index,
           chunk_start_time: start,
-          is_partial: false,
+          // Match Whisper's short-window flag on completed chunk events, so
+          // browser editing checks exercise the real native boundary.
+          is_partial: true,
           confidence: 0.93,
           audio_start_time: start,
           audio_end_time: start + 2.4,

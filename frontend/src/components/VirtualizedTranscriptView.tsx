@@ -79,6 +79,9 @@ export interface VirtualizedTranscriptViewProps {
   colorIndices?: Map<string, number>;
   /** Synchronous recording-scoped correction; throwing keeps the draft unsaved. */
   onTextChange?: (segmentId: string, text: string) => void;
+  onTextBlur?: (segmentId: string) => void;
+  onTextDiscard?: (segmentId: string) => Promise<void>;
+  textSaveErrors?: Record<string, string>;
   editingDisabled?: boolean;
 }
 
@@ -162,6 +165,9 @@ const TurnRow = memo(function TurnRow({
   onMergeSpeaker,
   onSeek,
   onTextChange,
+  onTextBlur,
+  onTextDiscard,
+  saveError,
   editingDisabled,
   onEditingChange,
   onUnsavedChange,
@@ -180,6 +186,9 @@ const TurnRow = memo(function TurnRow({
   onMergeSpeaker?: VirtualizedTranscriptViewProps['onMergeSpeaker'];
   onSeek?: VirtualizedTranscriptViewProps['onSeek'];
   onTextChange?: VirtualizedTranscriptViewProps['onTextChange'];
+  onTextBlur?: VirtualizedTranscriptViewProps['onTextBlur'];
+  onTextDiscard?: VirtualizedTranscriptViewProps['onTextDiscard'];
+  saveError?: string;
   editingDisabled?: boolean;
   onEditingChange: (segmentId: string, focused: boolean) => void;
   onUnsavedChange: (segmentId: string, unsaved: boolean) => void;
@@ -255,7 +264,10 @@ const TurnRow = memo(function TurnRow({
               displayText={shownText(turn.text, textMode)}
               label={`Transcript at ${clock(turn.timestamp)}`}
               readOnly={editingDisabled}
+              saveError={saveError}
               onChange={next => onTextChange(turn.id, next)}
+              onBlur={() => onTextBlur?.(turn.id)}
+              onDiscard={onTextDiscard ? () => onTextDiscard(turn.id) : undefined}
               onFocusChange={focused => onEditingChange(turn.id, focused)}
               onUnsavedChange={unsaved => onUnsavedChange(turn.id, unsaved)}
             />
@@ -291,6 +303,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   textMode = 'tidy',
   colorIndices: givenColorIndices,
   onTextChange,
+  onTextBlur,
+  onTextDiscard,
+  textSaveErrors,
   editingDisabled = false,
 }) => {
   const userName = useUserName();
@@ -378,11 +393,11 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   // Follow playback.
   const lastFollowed = useRef(-1);
   useEffect(() => {
-    if (!followPlayback || activeIndex < 0 || activeIndex === lastFollowed.current) return;
+    if (!followPlayback || editingSegmentId !== null || activeIndex < 0 || activeIndex === lastFollowed.current) return;
     lastFollowed.current = activeIndex;
     scrollToTurn(activeIndex);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [followPlayback, activeIndex]);
+  }, [followPlayback, activeIndex, editingSegmentId]);
 
   // Deep link: bring the matching turn into view once it is loaded.
   const flashedFor = useRef<string | null>(null);
@@ -441,6 +456,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
       onMergeSpeaker={onMergeSpeaker}
       onSeek={onSeek}
       onTextChange={onTextChange}
+      onTextBlur={onTextBlur}
+      onTextDiscard={onTextDiscard}
+      saveError={textSaveErrors?.[turn.id]}
       editingDisabled={editingDisabled}
       onEditingChange={onEditingChange}
       onUnsavedChange={onUnsavedChange}

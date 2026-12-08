@@ -291,7 +291,10 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             timestamp: update.timestamp,
             sequence_id: update.sequence_id,
             chunk_start_time: update.chunk_start_time,
-            is_partial: update.is_partial,
+            // transcript-update is emitted once per completed VAD chunk. Whisper's
+            // legacy `is_partial` means its audio window was <15s, not that a
+            // later event will revise these words. Do not lock those rows.
+            is_partial: false,
             confidence: update.confidence,
             // NEW: Recording-relative timestamps for playback sync
             audio_start_time: update.audio_start_time,
@@ -424,7 +427,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       timestamp: update.timestamp,
       sequence_id: update.sequence_id || 0,
       chunk_start_time: update.chunk_start_time,
-      is_partial: update.is_partial,
+      // This entry point also receives completed chunk events, including short
+      // Whisper windows whose provider-level flag is misleadingly "partial".
+      is_partial: false,
       confidence: update.confidence,
       audio_start_time: update.audio_start_time,
       audio_end_time: update.audio_end_time,

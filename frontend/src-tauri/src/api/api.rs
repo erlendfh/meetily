@@ -1196,6 +1196,26 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
     }
 }
 
+/// Save a correction without replacing its transcript row or audio metadata.
+#[tauri::command]
+pub async fn api_update_transcript_text(
+    state: tauri::State<'_, AppState>,
+    meeting_id: String,
+    transcript_id: String,
+    expected_text: String,
+    text: String,
+) -> Result<(), String> {
+    // Share the speaker/retranscription lock through the folder mirror so a
+    // concurrent rewrite cannot publish an older copy of transcripts.json.
+    let _operation_guard = crate::diarization::operation_guard().await;
+    let pool = state.db_manager.pool();
+    TranscriptsRepository::update_text(pool, &meeting_id, &transcript_id, &expected_text, &text)
+        .await
+        .map_err(|error| format!("Failed to save transcript text: {}", error))?;
+    crate::diarization::mirror_transcripts_json(pool, &meeting_id).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn api_save_meeting_title<R: Runtime>(
     _app: AppHandle<R>,

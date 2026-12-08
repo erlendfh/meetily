@@ -58,13 +58,30 @@ test('native reload history reapplies persisted text by sequence', async () => {
   expect(current.transcripts[0]).toMatchObject({ id: 'native-id', text: 'Correct word', speaker: 'You', source_type: 'mic', audio_start_time: 0, audio_end_time: 2 });
 });
 
-test('partial segments and failed persistence cannot modify the Stop snapshot', async () => {
+test('failed persistence cannot modify the Stop snapshot', async () => {
   await mount();
   await act(async () => { current.addTranscript(update(0, true)); current.addTranscript(update(1)); });
-  expect(() => current.editTranscriptText(current.transcripts[0].id, 'Too soon')).toThrow();
   localStorage.setItem = () => { throw new Error('quota'); };
   expect(() => current.editTranscriptText(current.transcripts[1].id, 'Not retained')).toThrow('quota');
   expect(current.transcriptsRef.current.map(t => t.text)).toEqual(['Wrong word', 'Wrong word']);
+});
+
+test('completed short Whisper results remain editable when the provider marks them partial', async () => {
+  await mount();
+  await act(async () => { onUpdate(update(1, true)); current.flushBuffer(); });
+  expect(current.transcripts[0].is_partial).toBe(false);
+  const id = current.transcripts[0].id;
+  await act(async () => { current.editTranscriptText(id, 'Short Whisper correction'); });
+  await act(async () => { onUpdate(update(1, true)); current.flushBuffer(); });
+  expect(current.transcriptsRef.current[0].text).toBe('Short Whisper correction');
+});
+
+test('manual completed-update path also treats the short-window provider flag as finalized', async () => {
+  await mount();
+  await act(async () => { current.addTranscript(update(0, true)); });
+  expect(current.transcripts[0].is_partial).toBe(false);
+  await act(async () => { current.editTranscriptText(current.transcripts[0].id, 'Corrected'); });
+  expect(current.transcriptsRef.current[0].text).toBe('Corrected');
 });
 
 test('late history merges preserve an incoming editable row identity and newer segments', async () => {

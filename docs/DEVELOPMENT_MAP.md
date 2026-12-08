@@ -157,8 +157,15 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 Completed live segments are directly editable in `recording/LiveSession.tsx` →
 `VirtualizedTranscriptView.tsx` → `EditableTranscriptText.tsx`, including while
 paused. Editable views retain individual segment boundaries and virtualize from
-the first row; focused rows and failed drafts are pinned in the virtualizer range and automatic
-scrolling pauses until blur. Partial recognition remains read-only. Editing
+the first row; focused rows and failed drafts are pinned in the virtualizer range
+and automatic scrolling pauses until blur. The live `transcript-update` event is
+emitted once per completed VAD chunk under a new native sequence ID. Whisper's
+legacy `is_partial` flag only means its input window is shorter than 15 seconds;
+it does not mean the emitted words will be revised. `TranscriptContext` normalizes
+these completed events to `is_partial: false` at both ingestion entry points.
+Treating that provider flag as UI finality previously made short Whisper segments
+read-only; the earlier synthetic preview always emitted false and missed it.
+True UI partial rows (if supplied separately) remain read-only. Editing
 shows the full original words even when the unfocused display hides fillers.
 `TranscriptContext.editTranscriptText` persists each input synchronously through
 `lib/live-transcript-edits.ts`, keyed by recovery meeting ID/native sequence ID,
@@ -173,16 +180,45 @@ row identity and recording-relative seconds are untouched. Native history and
 the recording folder's raw `transcripts.json` keep the recognition output; the
 saved SQLite transcript contains corrections. Explicit post-call enhancement
 replaces text corrections, as the handoff explains; Keep live transcript retains
-them. Saved meeting text editing is outside this change.
+them.
+
+Saved meetings use the same direct text editor. `usePaginatedTranscripts` feeds
+`useSavedTranscriptEditing` and the per-meeting `SavedTranscriptEdits` queue;
+the corrected text flows to display, copy/export, and meeting data immediately.
+Drafts persist synchronously in localStorage by saved meeting/row ID, autosave
+after a 400 ms typing pause, and flush on blur and navigation. Each row has one
+native request in flight; subsequent edits use the previous successful text as
+their expected value. The in-flight transition is persisted before IPC so a
+reload after a native commit can replay it idempotently before newer typing.
+Save errors remain visible alongside the retained draft; conflicting edits can
+be copied or explicitly discarded to reload the latest saved text.
+Late pagination/refetch responses cannot restore text older than a local save.
+The native `api_update_transcript_text` command holds the shared post-call
+operation lock through a transactional compare-and-set and best-effort
+`transcripts.json` mirror. The repository changes only `transcripts.transcript`
+and `meetings.updated_at`; row identity, source, speaker, timing, and voice links
+remain intact. Missing/replaced rows and conflicting text fail without overwriting
+the newer transcript; retrying an already-committed value is safe. No schema
+migration or release-number change is needed. Existing summaries are not
+automatically regenerated when words change.
 Synthetic coverage: `tests/lib/live-transcript-edits.test.ts` and the isolated
 `tests/transcript-editing/{context,view,recovery}.test.tsx` files cover sequence
 zero, meeting isolation, reload, input-before-blur/Stop, recovery, focused-row
 retention across incoming speech and the virtualization threshold, partial
-gating, and failed persistence. All 43 isolated frontend test files and the Next
-production build passed. The synthetic browser preview retained focus as ten
+gating, short Whisper results with `is_partial: true`, and failed persistence.
+`tests/transcript-editing/{saved-text,saved-view-hook}.test.{ts,tsx}` cover saved
+draft reload, serialized saves, navigation, stale reads, and errors. Native
+`cargo test -p meetily --lib update_text` exercises SQLite reload, search changes,
+Unicode/empty text, compare-and-set conflicts, idempotence, rollback, and retained
+voice/source/timing metadata. The full native suite passed 504 tests (11 optional
+audio/model tests ignored; no real fixture was used). The earlier synthetic
+browser preview retained focus as ten
 segments arrived and showed the correction on the saved meeting after Stop and
 Keep live transcript. These checks do not qualify physical audio capture or an
 installed desktop build; native screenshot capture was unavailable for layout QA.
+The follow-up browser check uses `is_partial: true` on completed preview chunks,
+verifies live typing through Stop, then verifies direct saved-page editing after
+navigating away and back. All 46 isolated frontend files passed for this follow-up.
 
 ### Time and identity invariants
 

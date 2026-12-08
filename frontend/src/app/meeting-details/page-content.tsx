@@ -63,6 +63,10 @@ export default function PageContent({
   onSummaryReady,
   onMeetingUpdated,
   onRefetchTranscripts,
+  onTranscriptTextChange,
+  onTranscriptTextBlur,
+  onTranscriptTextDiscard,
+  transcriptTextErrors,
   segments,
   hasMore,
   isLoadingMore,
@@ -81,6 +85,10 @@ export default function PageContent({
   onSummaryReady?: (summary: Summary) => void;
   onMeetingUpdated?: () => Promise<void>;
   onRefetchTranscripts?: () => Promise<void>;
+  onTranscriptTextChange?: (segmentId: string, text: string) => void;
+  onTranscriptTextBlur?: (segmentId: string) => void;
+  onTranscriptTextDiscard?: (segmentId: string) => Promise<void>;
+  transcriptTextErrors?: Record<string, string>;
   segments?: TranscriptSegmentData[];
   hasMore?: boolean;
   isLoadingMore?: boolean;
@@ -444,6 +452,10 @@ export default function PageContent({
           <div className="min-h-0 flex-1">
             <VirtualizedTranscriptView
               segments={transcriptSegments}
+              onTextChange={onTranscriptTextChange}
+              onTextBlur={onTranscriptTextBlur}
+              onTextDiscard={onTranscriptTextDiscard}
+              textSaveErrors={transcriptTextErrors}
               disableAutoScroll
               hasMore={hasMore}
               isLoadingMore={isLoadingMore}

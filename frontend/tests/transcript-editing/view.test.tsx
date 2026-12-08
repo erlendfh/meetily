@@ -66,3 +66,13 @@ test('failed drafts remain pinned after blur and while another segment is focuse
   expect(virtualOptions.rangeExtractor({ startIndex: 10, endIndex: 12 })).toEqual([0, 2, 10, 11, 12]);
   expect(fields[0].props.value).toBe('Unsaved draft');
 });
+
+test('saved-meeting errors are shown next to the text and leaving the field retries persistence', async () => {
+  let retryId: string | undefined;
+  await act(async () => { root = create(<VirtualizedTranscriptView segments={segments(1)} onTextChange={() => {}} onTextBlur={id => { retryId = id; }} textSaveErrors={{ s0: 'Could not save: database busy. Draft retained.' }} />); });
+  expect(root.root.findByProps({ role: 'alert' }).children.join('')).toContain('database busy');
+  const field = root.root.findByType('textarea');
+  expect(field.props['aria-invalid']).toBe(true);
+  await act(async () => field.props.onBlur());
+  expect(retryId).toBe('s0');
+});

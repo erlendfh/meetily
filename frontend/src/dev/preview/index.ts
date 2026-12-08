@@ -746,6 +746,12 @@ function handle(cmd: string, args: Args): unknown {
         groups: row.groups.map((group) => ({ ...group, meetingCount: history.filter((entry) => meeting(entry.meetingId)?.group_id === group.id).length })),
       };
     }
+    case 'api_update_transcript_text': {
+      const row = transcripts(args.meetingId).find(line => line.id === args.transcriptId);
+      if (!row || (row.text !== args.expectedText && row.text !== args.text)) throw new Error('Transcript changed; refresh before editing again.');
+      row.text = args.text;
+      return null;
+    }
     case 'api_create_person': {
       const person = { id: newId('person'), displayName: args.displayName, email: args.email ?? null, company: args.company ?? null, role: args.role ?? null, phone: args.phone ?? null, notes: null };
       state.people.push(person);

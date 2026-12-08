@@ -11,6 +11,61 @@ use uuid::Uuid;
 pub struct TranscriptsRepository;
 
 impl TranscriptsRepository {
+    /// Compare-and-set only the words: voice slots, source and recording-relative
+    /// timing belong to the original row and must survive a correction.
+    pub async fn update_text(
+        pool: &SqlitePool,
+        meeting_id: &str,
+        transcript_id: &str,
+        expected_text: &str,
+        text: &str,
+    ) -> Result<(), SqlxError> {
+        let mut transaction = pool.begin().await?;
+        // Start with the conditional write so competing editors cannot both
+        // read the same value and overwrite one another within SQLite.
+        let changed = sqlx::query(
+            "UPDATE transcripts SET transcript = ? WHERE id = ? AND meeting_id = ? AND transcript = ?",
+        )
+        .bind(text)
+        .bind(transcript_id)
+        .bind(meeting_id)
+        .bind(expected_text)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+
+        if changed == 0 {
+            let stored: Option<String> = sqlx::query_scalar(
+                "SELECT transcript FROM transcripts WHERE id = ? AND meeting_id = ?",
+            )
+            .bind(transcript_id)
+            .bind(meeting_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            match stored {
+                // The first attempt may have committed before its caller lost
+                // the response. A retry must not discard that successful edit.
+                Some(stored) if stored == text => {}
+                Some(_) => return Err(SqlxError::Protocol(
+                    "Transcript text changed since editing began. Your draft was not applied.".into(),
+                )),
+                None => return Err(SqlxError::RowNotFound),
+            }
+        } else {
+            let updated = sqlx::query("UPDATE meetings SET updated_at = ? WHERE id = ?")
+                .bind(Utc::now())
+                .bind(meeting_id)
+                .execute(&mut *transaction)
+                .await?
+                .rows_affected();
+            if updated == 0 {
+                return Err(SqlxError::RowNotFound);
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
     /// Saves a new meeting and its associated transcript segments.
     /// This function uses a transaction to ensure that either both the meeting
     /// and all its transcripts are saved, or none of them are.
@@ -494,6 +549,125 @@ async fn link_effective_person(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn update_text_survives_reload_preserves_metadata_and_updates_search() {
+        use crate::database::repositories::meeting::MeetingsRepository;
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(dir.path().join("transcript-edit.sqlite"))
+            .create_if_missing(true);
+        let pool = SqlitePool::connect_with(options.clone()).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let line = TranscriptSegment {
+            id: "unused".into(), text: "oldquartz wording".into(), timestamp: "original timestamp".into(),
+            audio_start_time: Some(1.25), audio_end_time: Some(3.75), duration: Some(2.5),
+            speaker: Some("Alice + Speaker 2".into()), source_type: Some("system".into()),
+            sequence_id: Some(0),
+        };
+        let meeting = TranscriptsRepository::save_transcript(
+            &pool, "Editing test", &[line], None, None,
+        ).await.unwrap();
+        let transcript_id: String = sqlx::query_scalar("SELECT id FROM transcripts WHERE meeting_id = ?")
+            .bind(&meeting).fetch_one(&pool).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let assigned_voice = voices::ensure_voice(&mut conn, &meeting, "Bob").await.unwrap();
+        voices::reassign_slot(&mut conn, &meeting, &transcript_id, 1, &assigned_voice).await.unwrap();
+        drop(conn);
+        let before: (i64, String, String, String, f64, f64, f64, String, String) = sqlx::query_as(
+            "SELECT rowid, id, timestamp, meeting_id, audio_start_time, audio_end_time, duration, speaker, source_type FROM transcripts WHERE meeting_id = ?",
+        ).bind(&meeting).fetch_one(&pool).await.unwrap();
+        let slots_before: Vec<(String, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT transcript_id, slot, detected_voice_id, assigned_voice_id FROM transcript_voices ORDER BY slot",
+        ).fetch_all(&pool).await.unwrap();
+        let voices_before: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, label, source_type, person_id, merged_into_id FROM meeting_voices ORDER BY id",
+        ).fetch_all(&pool).await.unwrap();
+        sqlx::query("UPDATE meetings SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?")
+            .bind(&meeting).execute(&pool).await.unwrap();
+
+        TranscriptsRepository::update_text(&pool, &meeting, &before.1, "oldquartz wording", "newtopaz — ÆØÅ 世界\nSecond line").await.unwrap();
+        pool.close().await;
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+
+        let loaded = MeetingsRepository::get_meeting(&pool, &meeting).await.unwrap().unwrap();
+        assert_eq!(loaded.transcripts.len(), 1);
+        assert_eq!(loaded.transcripts[0].text, "newtopaz — ÆØÅ 世界\nSecond line");
+        let after = sqlx::query_as::<_, (i64, String, String, String, f64, f64, f64, String, String)>(
+            "SELECT rowid, id, timestamp, meeting_id, audio_start_time, audio_end_time, duration, speaker, source_type FROM transcripts WHERE meeting_id = ?",
+        ).bind(&meeting).fetch_one(&pool).await.unwrap();
+        assert_eq!(after, before);
+        let slots_after = sqlx::query_as::<_, (String, i64, String, Option<String>)>(
+            "SELECT transcript_id, slot, detected_voice_id, assigned_voice_id FROM transcript_voices ORDER BY slot",
+        ).fetch_all(&pool).await.unwrap();
+        assert_eq!(slots_after, slots_before);
+        let voices_after = sqlx::query_as::<_, (String, String, Option<String>, Option<String>, Option<String>)>(
+            "SELECT id, label, source_type, person_id, merged_into_id FROM meeting_voices ORDER BY id",
+        ).fetch_all(&pool).await.unwrap();
+        assert_eq!(voices_after, voices_before);
+        assert_ne!(loaded.updated_at, "2020-01-01T00:00:00+00:00");
+        assert!(TranscriptsRepository::search_transcripts(&pool, "oldquartz").await.unwrap().is_empty());
+        let matches = TranscriptsRepository::search_transcripts(&pool, "newtopaz").await.unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, meeting);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn update_text_rejects_wrong_meeting_missing_rows_and_stale_drafts() {
+        use voices::test_support::*;
+        let pool = migrated_pool().await;
+        add_meeting(&pool, "m1").await;
+        add_meeting(&pool, "m2").await;
+        add_line(&pool, "m1", "line", "You", Some("mic")).await;
+        for (meeting, row, expected) in [("m2", "line", "words line"), ("m1", "missing", "words line"), ("m1", "line", "stale")] {
+            assert!(TranscriptsRepository::update_text(&pool, meeting, row, expected, "replacement").await.is_err());
+        }
+        let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE id = 'line'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(text, "words line");
+        let times: Vec<String> = sqlx::query_scalar("SELECT updated_at FROM meetings ORDER BY id")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(times, ["2026-09-01", "2026-09-01"]);
+
+        TranscriptsRepository::update_text(&pool, "m1", "line", "words line", "replacement").await.unwrap();
+        assert!(TranscriptsRepository::update_text(&pool, "m1", "line", "words line", "newer draft").await.is_err());
+        let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE id = 'line'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(text, "replacement");
+        let other_time: String = sqlx::query_scalar("SELECT updated_at FROM meetings WHERE id = 'm2'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(other_time, "2026-09-01");
+    }
+
+    #[tokio::test]
+    async fn update_text_allows_empty_text_and_idempotent_retry() {
+        use voices::test_support::*;
+        let pool = migrated_pool().await;
+        add_meeting(&pool, "m1").await;
+        add_line(&pool, "m1", "line", "Speaker 1", None).await;
+        TranscriptsRepository::update_text(&pool, "m1", "line", "words line", "").await.unwrap();
+        TranscriptsRepository::update_text(&pool, "m1", "line", "words line", "").await.unwrap();
+        let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE id = 'line'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(text, "");
+    }
+
+    #[tokio::test]
+    async fn update_text_rolls_back_when_meeting_timestamp_cannot_be_updated() {
+        use voices::test_support::*;
+        let pool = migrated_pool().await;
+        add_meeting(&pool, "m1").await;
+        add_line(&pool, "m1", "line", "You", Some("mic")).await;
+        sqlx::raw_sql("CREATE TRIGGER reject_timestamp BEFORE UPDATE OF updated_at ON meetings BEGIN SELECT RAISE(ABORT, 'timestamp rejected'); END;")
+            .execute(&pool).await.unwrap();
+        let error = TranscriptsRepository::update_text(&pool, "m1", "line", "words line", "replacement").await.unwrap_err();
+        assert!(error.to_string().contains("timestamp rejected"));
+        let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE id = 'line'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(text, "words line");
+    }
 
     #[tokio::test]
     async fn save_links_live_named_speaker_for_enrollment() {
