@@ -156,8 +156,20 @@ Paths below are relative to `frontend/src-tauri/src/` unless marked frontend.
 
 Completed live segments are directly editable in `recording/LiveSession.tsx` →
 `VirtualizedTranscriptView.tsx` → `EditableTranscriptText.tsx`, including while
-paused. Editable views retain individual segment boundaries and virtualize from
-the first row. Transcript fields use the blinking caret as their focus cue, with
+paused. Editable views visually group consecutive same-speaker segments with gaps
+from zero through 2.5 seconds, showing one speaker/timestamp header and a connected
+bubble surface. They retain individual segment boundaries and virtualize from
+the first row: each field stays keyed by its original segment ID, rather than
+being moved under a merged parent when new speech or speaker changes regroup the
+run. Edits therefore retain their original text/timing owner, caret, and failure
+state. Overlapping turns and longer gaps start another bubble. Playback marks the
+shared group border; deep links still target an individual row. To correct a
+continuation's speaker, focus its text and use the shared speaker header; the
+header remembers that selection through blur and targets that segment, defaulting
+to the first member when no segment in that group was selected. Fractional row
+measurements and a one-pixel overlap with opaque bubble fills prevent rendering
+seams between virtualized pieces. Transcript fields
+use the blinking caret as their focus cue, with
 no field outline or focus ring. Focused rows and failed drafts stay pinned in
 the virtualizer range and automatic scrolling pauses until blur. The live
 `transcript-update` event is
@@ -210,7 +222,8 @@ automatically regenerated when words change.
 Synthetic coverage: `tests/lib/live-transcript-edits.test.ts` and the isolated
 `tests/transcript-editing/{context,view,recovery}.test.tsx` files cover sequence
 zero, meeting isolation, reload, input-before-blur/Stop, recovery, focused-row
-retention across incoming speech and the virtualization threshold, partial
+retention across incoming speech and the virtualization threshold, grouped headers,
+gap/overlap boundaries, regrouped failed drafts, per-member text and speaker edits, partial
 gating, short Whisper results with `is_partial: true`, and failed persistence.
 `tests/transcript-editing/{saved-text,saved-view-hook}.test.{ts,tsx}` cover saved
 draft reload, serialized saves, navigation, stale reads, and errors. Native

@@ -112,14 +112,19 @@ function shownText(text: string, mode: TranscriptTextMode): string {
   return mode === 'clean' ? cleanTranscriptText(text) : cleanFillers(text);
 }
 
-/** One turn per speaker run, joining fragments less than 2.5s apart. */
+/** Visual grouping never joins overlapping turns or crosses a speaker change. */
+function sharesSpeakerBubble(previous: TranscriptSegmentData | undefined, next: TranscriptSegmentData, maxGapSecs = 2.5): boolean {
+  if (!previous) return false;
+  const gap = next.timestamp - (previous.endTime ?? previous.timestamp);
+  return speakerKey(previous.speaker) === speakerKey(next.speaker) && gap >= 0 && gap <= maxGapSecs;
+}
+
+/** Read-only turns can join text; editable rows share only the visual surface. */
 function mergeTurns(segments: TranscriptSegmentData[], maxGapSecs = 2.5): Turn[] {
   const out: Turn[] = [];
   for (const segment of segments) {
     const last = out[out.length - 1];
-    const lastEnd = last?.endTime ?? last?.timestamp ?? 0;
-    const gap = segment.timestamp - lastEnd;
-    if (last && speakerKey(last.speaker) === speakerKey(segment.speaker) && gap >= 0 && gap <= maxGapSecs) {
+    if (last && sharesSpeakerBubble(last, segment, maxGapSecs)) {
       last.text = `${last.text.trim()} ${segment.text.trim()}`.replace(/\s+/g, ' ').trim();
       last.endTime = segment.endTime ?? segment.timestamp;
       last.memberIds.push(segment.id);
@@ -160,6 +165,8 @@ const TurnRow = memo(function TurnRow({
   isStreaming,
   userName,
   active,
+  startsGroup,
+  endsGroup,
   flash,
   onSpeakerClick,
   onRenameSpeaker,
@@ -181,6 +188,8 @@ const TurnRow = memo(function TurnRow({
   isStreaming: boolean;
   userName: string;
   active: boolean;
+  startsGroup: boolean;
+  endsGroup: boolean;
   flash: boolean;
   onSpeakerClick?: VirtualizedTranscriptViewProps['onSpeakerClick'];
   onRenameSpeaker?: VirtualizedTranscriptViewProps['onRenameSpeaker'];
@@ -201,15 +210,16 @@ const TurnRow = memo(function TurnRow({
   const clickable = !!speaker && (!!onSpeakerClick || !!onRenameSpeaker);
 
   return (
-    <div id={`segment-${turn.id}`} className={cn('flex pb-3', isYou ? 'justify-end pl-8' : 'justify-start pr-8')}>
+    <div id={`segment-${turn.id}`} className={cn('flex', !startsGroup && '-mt-px', endsGroup && 'pb-3', isYou ? 'justify-end pl-8' : 'justify-start pr-8')}>
       <div className={cn('flex min-w-0 max-w-[92%] flex-col gap-1', onTextChange && 'w-full', isYou ? 'items-end' : 'items-start')}>
-        <div className={cn('flex items-center gap-2', isYou && 'flex-row-reverse')}>
+        {startsGroup && <div className={cn('flex items-center gap-2', isYou && 'flex-row-reverse')}>
           <span aria-hidden className={cn('h-2 w-2 shrink-0 rounded-full', speakerDot(speaker, colorIndex))} />
           {speaker && (
             <span className="group/speaker flex items-center gap-1">
               {clickable ? (
                 <button
                   type="button"
+                  title={onTextChange ? 'Click a transcript segment, then use this name to change its speaker.' : undefined}
                   onClick={(event) =>
                     onSpeakerClick ? onSpeakerClick(speaker, turn.id, event.currentTarget) : onRenameSpeaker?.(speaker, turn.id)
                   }
@@ -247,14 +257,19 @@ const TurnRow = memo(function TurnRow({
           ) : (
             <span className="text-[11px] tabular-nums text-af-text-4">{clock(turn.timestamp)}</span>
           )}
-        </div>
+        </div>}
         <div
           className={cn(
-            'rounded-2xl border px-3.5 py-2 transition-[box-shadow,border-color,background-color] duration-200',
+            'border-x px-3.5 transition-[box-shadow,border-color,background-color] duration-200',
+            startsGroup && 'rounded-t-2xl border-t pt-2',
+            endsGroup && 'rounded-b-2xl border-b pb-2',
             onTextChange && 'w-full',
             // Others' bubbles carry a faint wash of their colour (globals.css).
-            isYou ? 'rounded-tr-md border-af-accent/25 bg-af-accent/[0.12]' : 'af-speaker-bubble rounded-tl-md',
-            active && 'border-af-accent/60 shadow-[0_0_0_3px_rgb(var(--af-accent-rgb)/0.14)]',
+            isYou ? 'af-user-bubble border-af-accent/25' : 'af-speaker-bubble',
+            startsGroup && (isYou ? 'rounded-tr-md' : 'rounded-tl-md'),
+            active && 'border-af-accent/60',
+            // A shadow on every segment would draw seams inside a shared bubble.
+            active && startsGroup && endsGroup && 'shadow-[0_0_0_3px_rgb(var(--af-accent-rgb)/0.14)]',
             flash && 'animate-af-flash',
           )}
           style={isYou ? undefined : ({ '--chip': speakerColorValue(speaker, colorIndex) } as React.CSSProperties)}
@@ -310,15 +325,27 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
   editingDisabled = false,
 }) => {
   const userName = useUserName();
-  // Editable words keep their segment identity/timing; a merged string cannot
-  // be written back to multiple native segments without guessing boundaries.
+  // Keep editable rows keyed by segment even when their surfaces join. Moving
+  // editors into a newly merged parent would lose focus or failed local drafts
+  // when incoming history or speaker changes regroup the run.
   const turns = useMemo(() => onTextChange
     ? segments.map(segment => ({ ...segment, memberIds: [segment.id] }))
     : mergeTurns(segments), [segments, onTextChange]);
+  const groupStarts = useMemo(() => {
+    let start = 0;
+    return turns.map((turn, index) => {
+      if (!onTextChange || !sharesSpeakerBubble(turns[index - 1], turn)) start = index;
+      return start;
+    });
+  }, [turns, onTextChange]);
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
+  const lastSelectedSegment = useRef<string | null>(null);
   const [unsavedSegmentIds, setUnsavedSegmentIds] = useState<Set<string>>(() => new Set());
   const editingIndex = editingSegmentId ? turns.findIndex(turn => turn.id === editingSegmentId) : -1;
   const onEditingChange = useCallback((id: string, focused: boolean) => {
+    // A speaker-button click blurs the field first. Keep its selection so the
+    // shared header can still correct a continuation rather than only row one.
+    if (focused) lastSelectedSegment.current = id;
     setEditingSegmentId(current => focused ? id : current === id ? null : current);
   }, []);
   const onUnsavedChange = useCallback((id: string, unsaved: boolean) => {
@@ -357,6 +384,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     // after it move up a slot; keyed by position they kept the old slot's
     // height and overlapped the bubble above.
     getItemKey: (index) => turns[index]?.id ?? index,
+    // The default rounds row heights. Fractional line heights then leave a
+    // visible half-pixel seam between adjoining pieces of one speaker bubble.
+    measureElement: (element, entry) => entry?.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height,
     overscan: 10,
     rangeExtractor,
     onChange: () => startTransition(() => rerender()),
@@ -442,6 +472,11 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     return () => element.removeEventListener('scroll', onScroll);
   }, [onLoadMore, hasMore, isLoadingMore, isRecording]);
 
+  const speakerSegmentAt = (index: number) => {
+    const selected = turns.findIndex(line => line.id === lastSelectedSegment.current);
+    return selected >= 0 && groupStarts[selected] === groupStarts[index] ? turns[selected].id : turns[index].id;
+  };
+
   const row = (turn: Turn, index: number) => (
     <TurnRow
       turn={turn}
@@ -450,10 +485,16 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
       colorIndex={turn.speaker ? colorIndices.get(speakerKey(turn.speaker)) : undefined}
       isStreaming={streamingSegmentId === turn.id}
       userName={userName}
-      active={index === activeIndex}
+      active={activeIndex >= 0 && groupStarts[index] === groupStarts[activeIndex]}
+      startsGroup={groupStarts[index] === index}
+      endsGroup={index === turns.length - 1 || groupStarts[index + 1] !== groupStarts[index]}
       flash={index === flashIndex}
-      onSpeakerClick={onSpeakerClick}
-      onRenameSpeaker={onRenameSpeaker}
+      onSpeakerClick={onSpeakerClick ? (speaker, _id, anchor) => {
+        onSpeakerClick(speaker, speakerSegmentAt(index), anchor);
+      } : undefined}
+      onRenameSpeaker={onRenameSpeaker ? (speaker) => {
+        onRenameSpeaker(speaker, speakerSegmentAt(index));
+      } : undefined}
       onMergeSpeaker={onMergeSpeaker}
       onSeek={onSeek}
       onTextChange={onTextChange}

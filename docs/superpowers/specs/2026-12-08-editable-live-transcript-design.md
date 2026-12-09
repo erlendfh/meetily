@@ -6,10 +6,13 @@ both live and saved meeting screens must be editable.
 
 ## Approach
 
-Use an always-available plain-text editor per completed segment. Keep individual
-segment boundaries in editable views rather than merging nearby fragments into
-one editable string: merging would make corrected words ambiguous against the
-original timing. The recorder emits completed chunks once; Whisper's legacy
+Use an always-available plain-text editor per completed segment. Visually group
+consecutive same-speaker fragments with gaps from zero through 2.5 seconds into
+one connected bubble, with one speaker/timestamp header. Individual fields remain
+keyed and virtualized by source segment ID; merging their text into one editable
+string would make corrected words ambiguous against the original timing. Group
+membership changes never reparent a focused editor or failed draft. Overlapping
+turns and longer gaps remain separate. The recorder emits completed chunks once; Whisper's legacy
 `is_partial` flag denotes a short (<15 second) input window and is normalized
 to final at frontend ingestion. Genuine UI partials stay read-only. The rest of the recorder,
 including incoming speech, continues while editing; scrolling must not pull the
@@ -27,9 +30,10 @@ editing, even when filler cleanup normally hides some words. No rich-text paste.
 
 ## Alternatives
 
-Editing a merged bubble would require guessing how the replacement maps onto its
+Editing one merged string would require guessing how replacements map onto its
 member segments. A separate edit dialog conflicts with the requested interaction.
-Use per-segment editing with a recording-scoped correction overlay instead.
+Use visually connected, independently editable segments with the existing
+recording-scoped correction overlay instead.
 
 ## Scope and limits
 

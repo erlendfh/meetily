@@ -507,6 +507,11 @@ html[data-sidebar-drag] .af-rail > * {
     background-color: color-mix(in srgb, var(--chip, var(--af-text-4)) 7%, var(--af-panel-2));
     border-color: color-mix(in srgb, var(--chip, var(--af-text-4)) 24%, var(--af-border));
   }
+  /* Virtualized pieces overlap by 1px to cover rasterization seams. An opaque
+     equivalent of the accent wash prevents their overlapping fills darkening. */
+  .af-user-bubble {
+    background-color: color-mix(in srgb, var(--af-accent) 12%, var(--af-panel));
+  }
 }
 
 /* A user-chosen group color. Set --chip on the element (see GroupChip). */

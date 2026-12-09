@@ -91,3 +91,78 @@ for (const textMode of ['tidy', 'clean', 'verbatim'] as const) {
     expect(writes).toEqual([]);
   });
 }
+
+test('consecutive editable segments share one speaker/timestamp header while edits keep their segment ID', async () => {
+  const lines = ['Alice', 'Alice', 'Bob', 'Bob', 'Alice'].map((speaker, i) => ({
+    id: `line-${i}`, timestamp: i * 2, endTime: i * 2 + 1, text: `Original ${i}`, speaker,
+  }));
+  const edits: Array<[string, string]> = [];
+  const seeks: number[] = [];
+  await act(async () => { root = create(<VirtualizedTranscriptView segments={lines} onSpeakerClick={() => {}} onSeek={time => seeks.push(time)} onTextChange={(id, text) => edits.push([id, text])} />); });
+  const buttons = root.root.findAllByType('button');
+  const names = buttons.filter(button => !button.props['aria-label']);
+  expect(names.map(button => button.children.join(''))).toEqual(['Alice', 'Bob', 'Alice']);
+  const timestamps = buttons.filter(button => button.props['aria-label']?.startsWith('Play from'));
+  expect(timestamps.map(button => button.props['aria-label'])).toEqual(['Play from 00:00', 'Play from 00:04', 'Play from 00:08']);
+  const fields = root.root.findAllByType('textarea');
+  expect(fields.map(field => field.props.value)).toEqual(['Original 0', 'Original 1', 'Original 2', 'Original 3', 'Original 4']);
+  await act(async () => { fields[1].props.onFocus(); fields[1].props.onChange({ currentTarget: { value: 'Corrected second segment' } }); });
+  expect(edits).toEqual([['line-1', 'Corrected second segment']]);
+  expect(fields[0].props.value).toBe('Original 0');
+  await act(async () => timestamps[1].props.onClick());
+  expect(seeks).toEqual([4]);
+  expect(lines[1]).toEqual({ id: 'line-1', timestamp: 2, endTime: 3, text: 'Original 1', speaker: 'Alice' });
+});
+
+test('editable grouping uses the previous 2.5 second gap rule and keeps overlapping rows separate', async () => {
+  const lines = [
+    { id: 'a', timestamp: 0, endTime: 1, text: 'A', speaker: 'Alice' },
+    { id: 'b', timestamp: 3.5, endTime: 4.5, text: 'B', speaker: 'Alice' },
+    { id: 'c', timestamp: 7.01, endTime: 8, text: 'C', speaker: 'Alice' },
+    { id: 'd', timestamp: 7.5, endTime: 9, text: 'D', speaker: 'Alice' },
+  ];
+  await act(async () => { root = create(<VirtualizedTranscriptView segments={lines} onSpeakerClick={() => {}} onTextChange={() => {}} />); });
+  expect(root.root.findAllByType('button').map(button => button.children.join(''))).toEqual(['Alice', 'Alice', 'Alice']);
+  expect(root.root.findAllByType('textarea')).toHaveLength(4);
+});
+
+test('regrouping speaker runs keeps a failed member draft mounted and pinned', async () => {
+  const lines = ['Alice', 'Bob', 'Alice'].map((speaker, i) => ({ id: `r${i}`, timestamp: i * 2, endTime: i * 2 + 1, text: `Line ${i}`, speaker }));
+  const onTextChange = () => { throw new Error('quota'); };
+  await act(async () => { root = create(<VirtualizedTranscriptView segments={lines} onSpeakerClick={() => {}} onTextChange={onTextChange} />); });
+  const middle = root.root.findAllByType('textarea')[1];
+  await act(async () => { middle.props.onFocus(); middle.props.onChange({ currentTarget: { value: 'Retain this correction' } }); middle.props.onBlur(); });
+  await act(async () => { root.update(<VirtualizedTranscriptView segments={lines.map(line => ({ ...line, speaker: 'Alice' }))} onSpeakerClick={() => {}} onTextChange={onTextChange} />); });
+  expect(root.root.findAllByType('button').map(button => button.children.join(''))).toEqual(['Alice']);
+  expect(root.root.findAllByType('textarea')[1]).toBe(middle);
+  expect(middle.props.value).toBe('Retain this correction');
+  expect(root.root.findAllByProps({ role: 'alert' })).toHaveLength(1);
+  expect(virtualOptions.rangeExtractor({ startIndex: 2, endIndex: 2 })).toEqual([1, 2]);
+});
+
+test('shared speaker controls target the selected continuation after blur', async () => {
+  const lines = [
+    { id: 'first', timestamp: 0, endTime: 1, text: 'First', speaker: 'Alice' },
+    { id: 'second', timestamp: 2, endTime: 3, text: 'Second', speaker: 'Alice' },
+    { id: 'other', timestamp: 4, endTime: 5, text: 'Other', speaker: 'Bob' },
+  ];
+  const identified: string[] = [];
+  await act(async () => { root = create(<VirtualizedTranscriptView segments={lines} onTextChange={() => {}} onSpeakerClick={(_, id) => identified.push(id)} />); });
+  const continuation = root.root.findAllByType('textarea')[1];
+  await act(async () => continuation.props.onFocus());
+  await act(async () => continuation.props.onBlur());
+  const speakers = root.root.findAllByType('button');
+  await act(async () => speakers[0].props.onClick({ currentTarget: {} }));
+  await act(async () => speakers[1].props.onClick({ currentTarget: {} }));
+  expect(identified).toEqual(['second', 'other']);
+});
+
+test('live speaker reassignment also follows the selected segment within a shared bubble', async () => {
+  const lines = [0, 1].map(i => ({ id: `live-${i}`, timestamp: i * 2, endTime: i * 2 + 1, text: `Line ${i}`, speaker: 'Alice' }));
+  let target: string | undefined;
+  await act(async () => { root = create(<VirtualizedTranscriptView segments={lines} onTextChange={() => {}} onRenameSpeaker={(_, id) => { target = id; }} />); });
+  const field = root.root.findAllByType('textarea')[1];
+  await act(async () => { field.props.onFocus(); field.props.onBlur(); });
+  await act(async () => root.root.findByType('button').props.onClick({ currentTarget: {} }));
+  expect(target).toBe('live-1');
+});

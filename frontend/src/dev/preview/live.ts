@@ -8,6 +8,7 @@ import type { PreviewTranscript } from './fixtures';
 
 const SCRIPT: Array<[string, string]> = [
   ['You', 'Morning everyone, let’s keep this one short.'],
+  ['You', 'Let’s start with yesterday’s progress.'],
   ['Speaker 2', 'Sure. Yesterday I finished the export dialog and started on moving meetings between groups.'],
   ['Speaker 3', 'I’m still on the onboarding copy. Design review is Thursday at noon.'],
   ['You', 'Great. Any blockers?'],
